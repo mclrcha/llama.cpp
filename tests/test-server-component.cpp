@@ -442,18 +442,19 @@ static void test_decision_escape(testing & t) {
 }
 
 static void test_checkpoint_retention(testing & t) {
-    std::list<common_prompt_checkpoint> checkpoints;
+    server_checkpoint_list checkpoints;
     t.assert_true("empty", server_checkpoint_victim(checkpoints) == checkpoints.end());
     for (int64_t n : {4096, 8192, 8448, 16384}) {
-        checkpoints.emplace_back();
-        checkpoints.back().n_tokens = n;
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = n;
+        checkpoints.push_back(std::move(ckpt));
     }
-    checkpoints.front().reuse_count = 4;
+    checkpoints.front()->reuse_count = 4;
     auto victim = server_checkpoint_victim(checkpoints);
-    t.assert_equal("drop redundant boundary", int64_t(8448), victim->n_tokens);
+    t.assert_equal("drop redundant boundary", int64_t(8448), (*victim)->n_tokens);
     checkpoints.erase(victim);
-    t.assert_equal("preserve reused branch", int64_t(4096), checkpoints.front().n_tokens);
-    t.assert_equal("preserve longest prefix", int64_t(16384), checkpoints.back().n_tokens);
+    t.assert_equal("preserve reused branch", int64_t(4096), checkpoints.front()->n_tokens);
+    t.assert_equal("preserve longest prefix", int64_t(16384), checkpoints.back()->n_tokens);
     checkpoints.resize(1);
     t.assert_true("single", server_checkpoint_victim(checkpoints) == checkpoints.begin());
 }

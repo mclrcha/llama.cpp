@@ -450,11 +450,6 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         int64_t              conv_kernel_size,
         int64_t              conv_channels,
         int                  il) {
-    const auto * mctx_cur = inp->mctx;
-
-    const auto kv_head  = mctx_cur->get_head();
-    const auto mem_size = mctx_cur->get_size();
-
     const int64_t n_seqs = ubatch.n_seqs;
 
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
@@ -468,6 +463,23 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
     ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
     cb(conv_input, "conv_input", il);
+
+    // The HIP backend fuses the conv state writes into the convolution (decode conv prepare, prefill snapshots) by
+    // matching one CPY per rollback slot, so delta_net keeps those copies instead of the single SET_ROWS of
+    // build_conv_state_store (upstream #31660); same values. LLAMA_CONV_STATE_SET_ROWS=1 uses the SET_ROWS store.
+    static const bool use_set_rows = [] {
+        const char * value = getenv("LLAMA_CONV_STATE_SET_ROWS");
+        return value && atoi(value) != 0;
+    }();
+    if (use_set_rows) {
+        build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, 0);
+        return conv_input;
+    }
+
+    const auto * mctx_cur = inp->mctx;
+
+    const auto kv_head  = mctx_cur->get_head();
+    const auto mem_size = mctx_cur->get_size();
 
     const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
 

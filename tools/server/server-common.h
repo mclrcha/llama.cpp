@@ -26,8 +26,11 @@
 
 using json = common_json;
 
+// slot/prompt cache checkpoint list: a checkpoint does not change after it is created, so it is shared, not copied
+using server_checkpoint_list = std::list<std::shared_ptr<const common_prompt_checkpoint>>;
+
 // Keep useful branch points while retaining the chronological checkpoint order.
-std::list<common_prompt_checkpoint>::iterator server_checkpoint_victim(std::list<common_prompt_checkpoint> & checkpoints);
+server_checkpoint_list::iterator server_checkpoint_victim(server_checkpoint_list & checkpoints);
 
 #define SLT_DBG(slot, fmt, ...) LOG_DBG("slot %12.*s: id %2d | task %d | " fmt, 12, __func__, (slot).id, ((slot).task ? (slot).task->id : -1), __VA_ARGS__)
 #define SLT_TRC(slot, fmt, ...) LOG_TRC("slot %12.*s: id %2d | task %d | " fmt, 12, __func__, (slot).id, ((slot).task ? (slot).task->id : -1), __VA_ARGS__)

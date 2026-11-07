@@ -1062,6 +1062,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
+    // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
+    bool use_dev_features = false;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
             common_speculative_type type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
         : common_speculative_impl(type, n_seq, params.draft.n_max)
@@ -1176,6 +1179,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
+        {
+            const char * env = getenv("LLAMA_DFLASH_DEV");
+            const bool ascending = std::adjacent_find(target_layer_ids, target_layer_ids + target_layer_ids_n,
+                    [](int32_t a, int32_t b) { return a >= b; }) == target_layer_ids + target_layer_ids_n;
+
+            use_dev_features = !is_lilicorr && ascending && (env == nullptr || atoi(env) != 0);
+            if (use_dev_features) {
+                llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+                use_dev_features = llama_supports_embd_row(ctx_dft);
+                if (!use_dev_features) {
+                    llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
+                }
+            }
+            LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
+        }
+
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2 && !is_lilicorr);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
@@ -1267,6 +1287,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                if (use_dev_features) {
+                    // the features are the target batch rows in the target's device buffer
+                    batch_inject.clear();
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
+                        const llama_pos p          = batch_in.tokens[row].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                    }
+
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    if (rc != 0) {
+                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) offset);
+                        return false;
+                    }
+                    continue;
+                }
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
@@ -1629,11 +1668,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
-
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+
+        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
+        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -1808,15 +1847,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
-            verify_h_rows[seq_id] = n_rows;
+            if (is_mem_shared && !batch_in.tokens[i_batch_end[seq_id]].output) {
+                verify_h_rows[seq_id] = 0;
+                continue;
+            }
 
-            // accept() reads row min(n_accepted, n_rows - 1) with n_accepted <= n_max: a prompt batch only needs its
+            const bool all_rows_output = std::all_of(
+                    batch_in.tokens.begin() + i_batch_beg[seq_id],
+                    batch_in.tokens.begin() + i_batch_end[seq_id] + 1,
+                    [](const common_batch::token & token) { return token.output; });
+            const int32_t h_rows = is_mem_shared && !all_rows_output ? 1 : n_rows;
+            const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
+
+            verify_h_rows[seq_id] = h_rows;
+
+            // accept() reads row min(n_accepted, h_rows - 1) with n_accepted <= n_max: a prompt batch only needs its
             // first rows (and the last one, kept in pending_h)
-            const int32_t n_keep = std::min(n_rows, verify_h_max_rows());
+            const int32_t n_keep = std::min(h_rows, verify_h_max_rows());
             verify_h[seq_id].resize((size_t) n_keep * n_embd);
 
             for (int32_t i = 0; i < n_keep; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
+                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
@@ -2012,52 +2063,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
-        if (!dynamic_vocab.capacity || seq_id != 0) {
-            return false;
-        }
-        const uint32_t header[] = { 0x3256444d, uint32_t(dynamic_vocab.recent.size()), uint32_t(dynamic_priority.size()) };
-        data.resize(sizeof(header) + (header[1] + header[2])*sizeof(int32_t));
-        std::memcpy(data.data(), header, sizeof(header));
-        size_t offset = sizeof(header);
-        for (int32_t id : dynamic_vocab.recent) {
-            std::memcpy(data.data() + offset, &id, sizeof(id));
-            offset += sizeof(id);
-        }
-        if (!dynamic_priority.empty()) {
-            std::memcpy(data.data() + offset, dynamic_priority.data(), dynamic_priority.size()*sizeof(int32_t));
-        }
-        return true;
-    }
-
-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
-        if (!dynamic_vocab.capacity || seq_id != 0) {
-            return;
-        }
-        dynamic_vocab.recent.clear();
-        dynamic_priority.clear();
-        llama_set_mtp_draft_candidates(params.ctx_dft, nullptr, 0);
-        uint32_t header[3];
-        if (data.size() < sizeof(header)) {
-            return;
-        }
-        std::memcpy(header, data.data(), sizeof(header));
-        if (header[0] != 0x3256444d || header[1] > 3072 || header[2] > 64 ||
-                data.size() != sizeof(header) + (header[1] + header[2])*sizeof(int32_t)) {
-            return;
-        }
-        for (uint32_t i = 0; i < header[1]; ++i) {
-            int32_t id;
-            std::memcpy(&id, data.data() + sizeof(header) + i*sizeof(id), sizeof(id));
-            dynamic_vocab.observe(id);
-        }
-        dynamic_priority.resize(header[2]);
-        if (!dynamic_priority.empty()) {
-            std::memcpy(dynamic_priority.data(), data.data() + sizeof(header) + header[1]*sizeof(int32_t),
-                    dynamic_priority.size()*sizeof(int32_t));
-        }
-    }
-
     // rows of a processed batch that accept() can read (n_accepted is at most the number of drafted tokens)
     int32_t verify_h_max_rows() const {
         return std::max<int32_t>(params.n_max, 16) + 1;
@@ -2086,6 +2091,80 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         GGML_ASSERT(i_h < verify_h_max_rows() && "accepted more tokens than the MTP draft can propose");
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+    }
+
+    // state: the boundary hidden row (pending_h, upstream #30141), followed for seq 0 by the dynamic draft vocabulary
+    // (recent ids + priority list) when it is enabled
+    static constexpr uint32_t DYN_VOCAB_STATE_MAGIC = 0x3256444d;
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        const bool with_vocab = dynamic_vocab.capacity && seq_id == 0;
+        const uint32_t header[] = {
+            DYN_VOCAB_STATE_MAGIC,
+            with_vocab ? uint32_t(dynamic_vocab.recent.size()) : 0u,
+            with_vocab ? uint32_t(dynamic_priority.size())     : 0u,
+        };
+        data.resize(row_bytes + (with_vocab ? sizeof(header) + (header[1] + header[2])*sizeof(int32_t) : 0));
+        std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
+        if (!with_vocab) {
+            return true;
+        }
+
+        size_t offset = row_bytes;
+        std::memcpy(data.data() + offset, header, sizeof(header));
+        offset += sizeof(header);
+        for (int32_t id : dynamic_vocab.recent) {
+            std::memcpy(data.data() + offset, &id, sizeof(id));
+            offset += sizeof(id);
+        }
+        if (!dynamic_priority.empty()) {
+            std::memcpy(data.data() + offset, dynamic_priority.data(), dynamic_priority.size()*sizeof(int32_t));
+        }
+        return true;
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        if (data.size() >= row_bytes) {
+            std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        }
+
+        if (!dynamic_vocab.capacity || seq_id != 0) {
+            return;
+        }
+        dynamic_vocab.recent.clear();
+        dynamic_priority.clear();
+        llama_set_mtp_draft_candidates(params.ctx_dft, nullptr, 0);
+        uint32_t header[3];
+        if (data.size() < row_bytes + sizeof(header)) {
+            return;
+        }
+        const uint8_t * vdata = data.data() + row_bytes;
+        const size_t    vsize = data.size() - row_bytes;
+        std::memcpy(header, vdata, sizeof(header));
+        if (header[0] != DYN_VOCAB_STATE_MAGIC || header[1] > 3072 || header[2] > 64 ||
+                vsize != sizeof(header) + (header[1] + header[2])*sizeof(int32_t)) {
+            return;
+        }
+        for (uint32_t i = 0; i < header[1]; ++i) {
+            int32_t id;
+            std::memcpy(&id, vdata + sizeof(header) + i*sizeof(id), sizeof(id));
+            dynamic_vocab.observe(id);
+        }
+        dynamic_priority.resize(header[2]);
+        if (!dynamic_priority.empty()) {
+            std::memcpy(dynamic_priority.data(), vdata + sizeof(header) + header[1]*sizeof(int32_t),
+                    dynamic_priority.size()*sizeof(int32_t));
+        }
     }
 };
 

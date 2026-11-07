@@ -122,55 +122,22 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
 
 // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
 // default to the native W4A4 instructions on Blackwell.
-static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggml_tensor * dst, const int cc) {
+static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
 
     ggml_prec prec = prec_env;
     if (prec == GGML_PREC_UNDEFINED) {
-        prec = (ggml_prec) ggml_get_op_params_i32(dst, 3);
+        prec = prec_requested;
     }
 
     // Q4 only for the FP4 types on Blackwell
     GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
-    const bool can_use_q4 = (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
+    const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
     if (prec == GGML_PREC_Q8 || !can_use_q4) {
         return GGML_PREC_Q8;
     }
     return GGML_PREC_Q4;
 }
-
-#if defined(GGML_USE_HIP)
-// MoE MMQ without stream-k launches one block per (row tile, column tile, expert) for the worst case of all tokens on
-// one expert, so ~95% of the blocks exit at once (65536 blocks for a 2048-token gate projection). The list of the
-// non-empty (expert << 16 | column tile) pairs, -1 padded, lets the kernel run only those (GGML_HIP_MMQ_IDS_TILES=0 off).
-static __global__ void mmq_ids_build_tiles(
-        const int32_t * __restrict__ expert_bounds, const int n_experts, const int J, int32_t * __restrict__ tiles, const int ntiles_max) {
-    __shared__ int scan[1024];
-
-    const int e   = threadIdx.x;
-    const int cnt = e < n_experts ? (expert_bounds[e + 1] - expert_bounds[e] + J - 1) / J : 0;
-
-    scan[e] = cnt;
-    __syncthreads();
-    for (int off = 1; off < (int) blockDim.x; off <<= 1) {
-        const int v = e >= off ? scan[e - off] : 0;
-        __syncthreads();
-        scan[e] += v;
-        __syncthreads();
-    }
-
-    const int beg = scan[e] - cnt;
-    for (int k = 0; k < cnt; ++k) {
-        tiles[beg + k] = (e << 16) | k;
-    }
-
-    const int total = scan[blockDim.x - 1];
-    for (int i = total + e; i < ntiles_max; i += blockDim.x) {
-        tiles[i] = -1;
-    }
-}
-#endif
-
 
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
@@ -214,11 +181,18 @@ void ggml_cuda_mul_mat_q(
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
-        GGML_ASSERT(gate && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale);
+        GGML_ASSERT(gate && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale == !fusion->gate_scale);
         GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
-        fusion_device.gate      = gate->data;
-        fusion_device.glu_op    = fusion->glu_op;
-        fusion_device.glu_limit = fusion->glu_limit;
+        // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
+        for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
+            GGML_ASSERT(!scale || (src0->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+                ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
+        }
+        fusion_device.gate       = gate->data;
+        fusion_device.x_scale    = fusion->x_scale    ? fusion->x_scale->data    : nullptr;
+        fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
+        fusion_device.glu_op     = fusion->glu_op;
+        fusion_device.glu_limit  = fusion->glu_limit;
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -266,9 +240,8 @@ void ggml_cuda_mul_mat_q(
 
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
-    // With fusion dst is the GLU output, not a MUL_MAT; the fused types always quantize src1 to Q8_1.
-    // TODO support for Q4 precision if both tensors allow it
-    const ggml_prec prec_src1 = gate ? GGML_PREC_Q8 : ggml_cuda_mmq_get_prec_src1(src0, dst, cc);
+    // With fusion dst is the GLU output, not a MUL_MAT; the src1 precision requested by both fused MUL_MATs is in the fusion args.
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, gate ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
@@ -283,10 +256,7 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = ne12;
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-            // On RDNA3 and RDNA4 it is faster to pick the tile size against this value instead of ne12.
-            if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
-                ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
-            }
+            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
@@ -300,6 +270,8 @@ void ggml_cuda_mul_mat_q(
         * src1_load_chunk_size;
 
     if (!ids) {
+        const int ntj = (ne1 + J_best - 1) / J_best;
+
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
         GGML_ASSERT(!src1_q8_1_pre || !use_native_fp4);
 #if defined(GGML_USE_HIP)
@@ -374,7 +346,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ne1, J_best, fusion_device};
+            ntj, J_best, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -397,16 +369,20 @@ void ggml_cuda_mul_mat_q(
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
 
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool());
-    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool());
-    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool());
-    ggml_cuda_pool_alloc<char>    src1_q8_1(ctx.pool());
+    // tile_spec: one tile per J_best seam of the compact columns, then at most one extra tile per expert, see mmid.cu
+    const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
 
-    int32_t * ids_src1_d      = nullptr;
-    int32_t * ids_dst_d       = nullptr;
-    int32_t * expert_bounds_d = nullptr;
-    char    * src1_q8_1_d     = nullptr;
-    bool      prep_cached     = false; // expert maps and quantized activations come from the previous projection
+    ggml_cuda_pool_alloc<int32_t>                   ids_src1(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t>                   ids_dst(ctx.pool());
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool());
+    ggml_cuda_pool_alloc<char>                      src1_q8_1(ctx.pool());
+
+    int32_t                   * ids_src1_d  = nullptr;
+    int32_t                   * ids_dst_d   = nullptr;
+    ggml_cuda_mm_id_tile_spec * tile_spec_d = nullptr;
+    char                      * src1_q8_1_d = nullptr;
+    bool ids_cached = false; // expert maps (and tile_spec for this J_best) come from the previous projection
+    bool q8_cached  = false; // quantized activations come from the previous projection
 
 #if defined(GGML_USE_HIP)
     static const bool ids_cache_enabled = [] {
@@ -415,38 +391,42 @@ void ggml_cuda_mul_mat_q(
     }();
     if (ids_cache_enabled && dedup_bcast && !use_native_fp4 && ctx.mmvq_cache.enabled && ctx.curr_stream_no == 0) {
         const int64_t key[8] = { ne02, ne12, n_expert_used, ne11, si1, sis1, (int64_t) mmq_get_q8_1_ds_layout(src0->type), ne10_padded };
-        // sized for the largest tile so that projections with another J_best can share the buffers
+        // sized for the largest tile (ids_dst padding) and the smallest one (tile_spec count) so that projections with
+        // another J_best can share the buffers; their tile_spec is rebuilt by the ids helper
         const size_t n_src1  = GGML_PAD(ne_get_rows*sizeof(int32_t), 256);
         const size_t n_dst   = GGML_PAD((ne_get_rows + 128)*sizeof(int32_t), 256);
-        const size_t n_bnds  = GGML_PAD((ne02 + 1)*sizeof(int32_t), 256);
+        const size_t n_tspec = GGML_PAD(((ne_get_rows + 8 - 1)/8 + ne02)*sizeof(ggml_cuda_mm_id_tile_spec), 256);
         const size_t n_q8    = ne12*n_expert_used*ne10_padded * sizeof(block_q8_1_mmq)/QK8_1_MMQ +
             GGML_PAD(128*sizeof(block_q8_1_mmq), 512*sizeof(int));
         GGML_ASSERT(n_q8 >= nbytes_src1_q8_1);
+        GGML_ASSERT(J_best >= 8 && J_best <= 128);
         auto & cache = ctx.mmq_ids_cache;
-        const bool hit = cache.hit(ids, src1, key) && cache.size >= n_src1 + n_dst + n_bnds + n_q8;
-        char * buf = hit ? static_cast<char *>(cache.data) : cache.get(n_src1 + n_dst + n_bnds + n_q8, stream);
+        const bool hit = cache.hit(ids, src1, key) && cache.size >= n_src1 + n_dst + n_tspec + n_q8;
+        char * buf = hit ? static_cast<char *>(cache.data) : cache.get(n_src1 + n_dst + n_tspec + n_q8, stream);
         if (buf) {
-            ids_src1_d      = (int32_t *) buf;
-            ids_dst_d       = (int32_t *) (buf + n_src1);
-            expert_bounds_d = (int32_t *) (buf + n_src1 + n_dst);
-            src1_q8_1_d     = buf + n_src1 + n_dst + n_bnds;
-            prep_cached     = hit;
+            ids_src1_d  = (int32_t *) buf;
+            ids_dst_d   = (int32_t *) (buf + n_src1);
+            tile_spec_d = (ggml_cuda_mm_id_tile_spec *) (buf + n_src1 + n_dst);
+            src1_q8_1_d = buf + n_src1 + n_dst + n_tspec;
+            ids_cached  = hit && cache.J == J_best;
+            q8_cached   = hit;
             if (!hit) {
                 cache.set(ids, src1, key);
             }
+            cache.J = J_best;
         }
     }
 #endif
     if (!ids_src1_d) {
-        ids_src1_d      = ids_src1.alloc(ne_get_rows);
-        ids_dst_d       = ids_dst.alloc(ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
-        expert_bounds_d = expert_bounds.alloc(ne02 + 1);
-        src1_q8_1_d     = src1_q8_1.alloc(nbytes_src1_q8_1);
+        ids_src1_d  = ids_src1.alloc(ne_get_rows);
+        ids_dst_d   = ids_dst.alloc(ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
+        tile_spec_d = tile_spec.alloc(ntj);
+        src1_q8_1_d = src1_q8_1.alloc(nbytes_src1_q8_1);
     }
 
-    if (!prep_cached) {
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_d, ids_dst_d, expert_bounds_d,
-            ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+    if (!ids_cached) {
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_d, ids_dst_d, tile_spec_d,
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -459,7 +439,7 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne12_flat = 1;
     const int64_t ne13_flat = 1;
 
-    if (!prep_cached) {
+    if (!q8_cached) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
@@ -496,26 +476,21 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1_d, ids_dst_d, expert_bounds_d, dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1_d, ids_dst_d, tile_spec_d, dst_d,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
-        ne02, ne02, s02, s12, s2,
+        ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ne12, J_best, fusion_device};
+        ntj, J_best, fusion_device};
 
-    ggml_cuda_pool_alloc<int32_t> tiles(ctx.pool());
 #if defined(GGML_USE_HIP)
-    static const bool tiles_enabled = [] {
+    // Row tiles innermost with the tile_spec list in grid y: the order validated on RDNA4 for the fork's earlier MoE tile
+    // list (GGML_HIP_MMQ_IDS_TILES=0: upstream order, column tiles innermost).
+    static const bool rows_inner = [] {
         const char * value = getenv("GGML_HIP_MMQ_IDS_TILES");
         return !value || std::atoi(value) != 0;
     }();
-    if (tiles_enabled && ne02 <= 1024 && ne03 == 1 && !ggml_cuda_mmq_get_stream_k(src0->type, J_best, fallback, cc, prec_src1)) {
-        // sum over experts of ceil(n_e/J) <= n_rows/J + n_experts
-        args.ntiles_max = (ne_get_rows + J_best - 1)/J_best + ne02;
-        args.tiles      = tiles.alloc(args.ntiles_max);
-        mmq_ids_build_tiles<<<1, 1024, 0, stream>>>(expert_bounds_d, (int) ne02, J_best, tiles.get(), (int) args.ntiles_max);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    args.rows_inner = rows_inner && GGML_CUDA_CC_IS_RDNA4(cc);
 #endif
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
@@ -689,18 +664,20 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     return (!GGML_CUDA_CC_IS_CDNA(cc)) || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
 }
 
-bool ggml_cuda_mmq_fusion_is_efficient(const ggml_type type, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const int device) {
+bool ggml_cuda_mmq_fusion_is_efficient(
+        const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const int device) {
     const int    cc    = ggml_cuda_info().devices[device].cc;
     const int    nsm   = ggml_cuda_info().devices[device].nsm;
     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
 
-    // Same tile width as ggml_cuda_mul_mat_q; the fused kernel has no fallback, quantizes src1 to Q8_1 and writes I/2 output rows per tile.
-    const bool fallback = false;
-    const int  J_best   = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, GGML_PREC_Q8);
+    // Same tile width as ggml_cuda_mul_mat_q; the fused kernel has no fallback and writes I/2 output rows per tile.
+    const bool      fallback  = false;
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
+    const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1);
     if (J_best == 0) {
         return false;
     }
-    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, GGML_PREC_Q8).I / 2;
+    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;

@@ -139,6 +139,48 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_pr
     return GGML_PREC_Q4;
 }
 
+#if defined(GGML_USE_HIP)
+// The tile_spec list of mm_ids_helper keeps the tiles that contain a multiple of J in column order and puts the partial
+// last tile of each expert in an extra section at the end (no prefix sum over the experts). With the row tiles innermost
+// the blocks run in list order, so those extra tiles would run long after the other tiles of their expert, whose
+// weights are then no longer in the cache. This rebuilds the list with the tiles of each expert consecutive, as the
+// fork's earlier MoE tile list did (same tiles, so the same results); empty tiles pad the end. The extra tile of
+// expert e always ends at the last column of e, which gives the expert bounds.
+static __global__ void mmq_ids_sort_tiles(
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int nseams, const int n_experts, const int J,
+        ggml_cuda_mm_id_tile_spec * __restrict__ sorted, const int ntj) {
+    __shared__ int ends[1024];
+    __shared__ int scan[1024];
+
+    const int e = threadIdx.x;
+
+    const int hi = e < n_experts ? tile_spec[nseams + e].col_high : 0;
+    ends[e] = hi;
+    __syncthreads();
+    const int lo  = e == 0 ? 0 : ends[e - 1];
+    const int cnt = e < n_experts ? (hi - lo + J - 1) / J : 0;
+
+    scan[e] = cnt;
+    __syncthreads();
+    for (int off = 1; off < (int) blockDim.x; off <<= 1) {
+        const int v = e >= off ? scan[e - off] : 0;
+        __syncthreads();
+        scan[e] += v;
+        __syncthreads();
+    }
+
+    const int beg = scan[e] - cnt;
+    for (int k = 0; k < cnt; ++k) {
+        sorted[beg + k] = {e, lo + k*J, min(lo + (k + 1)*J, hi), /*padding =*/ 0};
+    }
+
+    const int total = scan[blockDim.x - 1];
+    for (int i = total + e; i < ntj; i += blockDim.x) {
+        sorted[i] = {0, 0, 0, /*padding =*/ 0};
+    }
+}
+#endif
+
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
@@ -491,6 +533,14 @@ void ggml_cuda_mul_mat_q(
         return !value || std::atoi(value) != 0;
     }();
     args.rows_inner = rows_inner && GGML_CUDA_CC_IS_RDNA4(cc);
+
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_sorted(ctx.pool());
+    if (args.rows_inner && ne02 <= 1024 && !ggml_cuda_mmq_get_stream_k(src0->type, J_best, fallback, cc, prec_src1)) {
+        const int nseams = (ne_get_rows + J_best - 1) / J_best;
+        mmq_ids_sort_tiles<<<1, 1024, 0, stream>>>(tile_spec_d, nseams, (int) ne02, J_best, tile_spec_sorted.alloc(ntj), ntj);
+        CUDA_CHECK(cudaGetLastError());
+        args.tile_spec = tile_spec_sorted.get();
+    }
 #endif
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);

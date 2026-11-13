@@ -5156,7 +5156,9 @@ static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml
     const auto * x      = norm->src[0];
     const auto * weight = mul->src[1];
     const auto * gate   = silu->src[0];
-    if (gate_mm && gate != gate_mm && !(gate->op == GGML_OP_RESHAPE && gate->src[0] == gate_mm && gate->data == gate_mm->data)) { return 0; }
+    // z reaches the SiLU as a reshape or (upstream #32102) an offset 0 view of the gate projection; contiguity is checked below
+    if (gate_mm && gate != gate_mm && !((gate->op == GGML_OP_RESHAPE || (gate->op == GGML_OP_VIEW && gate->view_offs == 0)) &&
+            gate->src[0] == gate_mm && gate->data == gate_mm->data)) { return 0; }
     if (x->ne[0] != 128 || x->ne[1] < 1 || x->ne[2] < 64 || x->ne[3] != 1 || weight->ne[0] != 128 || ggml_nelements(weight) != 128 ||
             !ggml_are_same_shape(x, gate) || !ggml_are_same_shape(x, dst)) { return 0; }
     for (const ggml_tensor * t : {x, weight, gate, static_cast<const ggml_tensor *>(norm), static_cast<const ggml_tensor *>(mul),

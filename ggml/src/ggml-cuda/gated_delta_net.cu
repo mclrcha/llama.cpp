@@ -1,6 +1,7 @@
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common.cuh"
+#include "graph.cuh" // ggml_cuda_stream_context (the journal checks for concurrent streams)
 #include "mma.cuh"
 
 #include <cstdint>

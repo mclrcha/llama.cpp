@@ -29,10 +29,6 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
             return false;
     }
 }
-
-static __device__ __forceinline__ void mmvq_prefetch_l2(const void * p) {
-    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
-}
 #endif
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
@@ -780,10 +776,10 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
                     const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx_pf) * ggml_cuda_type_traits<type>::bs;
-                    mmvq_prefetch_l2((const char *) vx + off);
+                    ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            mmvq_prefetch_l2((const char *) vgate + off);
+                            ggml_cuda_prefetch_l2((const char *) vgate + off);
                         }
                     }
                 }
@@ -1947,7 +1943,7 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1_d, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
 #if defined(GGML_USE_HIP)
@@ -2207,7 +2203,7 @@ void ggml_cuda_gdn_gates_q8(ggml_backend_cuda_context & ctx,
     bool reuse = false;
     char * quantized = cached ? cache.acquire(input, reuse) : temporary.alloc(bytes);
     if (!reuse) {
-        quantize_row_q8_1_cuda(static_cast<const float *>(input->data), nullptr, quantized, GGML_TYPE_Q8_0,
+        quantize_row_q8_1_cuda(static_cast<const float *>(input->data), quantized,
             5120, input->nb[1]/sizeof(float), input->nb[2]/sizeof(float), input->nb[3]/sizeof(float),
             5120, tokens, 1, 1, ctx.stream());
     }
@@ -2271,7 +2267,7 @@ void ggml_cuda_moe_down_reduce(ggml_backend_cuda_context & ctx, const ggml_tenso
     bool reuse = false;
     char * q = cache.acquire(input, reuse);
     if (!reuse) {
-        quantize_row_q8_1_cuda(static_cast<const float *>(input->data), nullptr, q, weights->type,
+        quantize_row_q8_1_cuda(static_cast<const float *>(input->data), q,
             512, 512, 4096, 4096, 512, 8, 1, 1, ctx.stream());
     }
     GGML_ASSERT(bytes <= cache.capacity);
@@ -2327,7 +2323,7 @@ void ggml_cuda_q8_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_te
     if(n_tokens>1) {
         // Same kernel and geometry as two separate matrix-vector products of the batch.
         if(!reuse) {
-            quantize_row_q8_1_cuda(static_cast<const float *>(input->data),nullptr,q,GGML_TYPE_Q8_0,
+            quantize_row_q8_1_cuda(static_cast<const float *>(input->data),q,
                 2048,2048,2048*n_tokens,2048*n_tokens,2048,n_tokens,1,1,ctx.stream());
         }
         static const bool batch_row1=[] { const char * v=std::getenv("GGML_HIP_Q8_BATCH_ROW1"); return !v || std::atoi(v)!=0; }();
@@ -2353,7 +2349,7 @@ void ggml_cuda_q8_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_te
         return;
     }
     if(!reuse) {
-        quantize_row_q8_1_cuda(static_cast<const float *>(input->data),nullptr,q,GGML_TYPE_Q8_0,
+        quantize_row_q8_1_cuda(static_cast<const float *>(input->data),q,
             2048,2048,2048,2048,2048,1,1,1,ctx.stream());
     }
     const ggml_cuda_kernel_launch_params params(dim3((a->ne[0]+b->ne[0])/8),dim3(32,4),0,ctx.stream());

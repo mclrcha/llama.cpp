@@ -6045,14 +6045,15 @@ struct test_residual_chain : public test_case {
 
 struct test_residual_rms : public test_case {
     const int64_t width, tokens;
-    const bool inplace, external, strided, inplace_norm;
+    const bool inplace, external, strided, inplace_norm, matmul;
     test_residual_rms(int64_t width, int64_t tokens, bool inplace = false, bool external = false,
-                      bool strided = false, bool inplace_norm = false)
-        : width(width), tokens(tokens), inplace(inplace), external(external), strided(strided), inplace_norm(inplace_norm) {}
+                      bool strided = false, bool inplace_norm = false, bool matmul = false)
+        : width(width), tokens(tokens), inplace(inplace), external(external), strided(strided), inplace_norm(inplace_norm), matmul(matmul) {}
     bool run_whole_graph() override { return true; }
     int eval_runs() override { return 4; }
-    std::string op_desc(ggml_tensor *) override { return "RESIDUAL_RMS"; }
-    std::string vars() override { return VARS_TO_STR6(width, tokens, inplace, external, strided, inplace_norm); }
+    std::string op_desc(ggml_tensor *) override { return matmul ? "RESIDUAL_RMS_MATMUL" : "RESIDUAL_RMS"; }
+    double max_nmse_err() override { return matmul ? 5e-4 : test_case::max_nmse_err(); }
+    std::string vars() override { return VARS_TO_STR7(width, tokens, inplace, external, strided, inplace_norm, matmul); }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto * storage = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width + (strided ? 2 : 0), tokens);
         auto * a = strided ? ggml_view_2d(ctx, storage, width, tokens, storage->nb[1], 0) : storage;
@@ -6061,7 +6062,12 @@ struct test_residual_rms : public test_case {
         auto * add = inplace ? ggml_add_inplace(ctx, a, b) : ggml_add(ctx, a, b);
         auto * norm = inplace_norm ? ggml_rms_norm_inplace(ctx, add, 1e-6f) : ggml_rms_norm(ctx, add, 1e-6f);
         auto * mul = ggml_mul(ctx, norm, w);
-        auto * out = ggml_concat(ctx, mul, add, 0);
+        auto * projected = mul;
+        if (matmul) {
+            auto * projection = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, width, 16);
+            projected = ggml_mul_mat(ctx, projection, mul);
+        }
+        auto * out = ggml_concat(ctx, projected, add, 0);
         if (external) { out = ggml_concat(ctx, out, norm, 0); }
         return out;
     }
@@ -14288,6 +14294,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
+    }
+
+    for (int64_t width : {2048, 5120}) {
+        test_cases.emplace_back(new test_residual_rms(width, 2048, false, false, false, false, true));
+        test_cases.emplace_back(new test_residual_rms(width, 2048, true, false, false, false, true));
+        test_cases.emplace_back(new test_residual_rms(width, 2048, false, true, false, false, true));
+        test_cases.emplace_back(new test_residual_rms(width, 2048, false, false, true, false, true));
     }
 
     return test_cases;

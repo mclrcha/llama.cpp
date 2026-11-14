@@ -33,7 +33,7 @@ void ggml_cuda_op_residual_rms(ggml_backend_cuda_context & ctx, ggml_tensor * ad
                              const ggml_tensor * norm, const ggml_tensor * weight, ggml_tensor * dst,
                              const ggml_tensor * first, const ggml_tensor * gated_mul, void * quantized = nullptr,
                              void * mmq_d4 = nullptr, void * mmq_ds4 = nullptr,
-                             const ggml_tensor * moe_experts = nullptr, const ggml_tensor * moe_weights = nullptr);
+                             const ggml_tensor * moe_experts = nullptr, const ggml_tensor * moe_weights = nullptr, void * f16 = nullptr);
 #endif
 
 #if defined(GGML_USE_HIP)

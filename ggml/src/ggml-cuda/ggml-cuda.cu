@@ -5035,8 +5035,27 @@ static int ggml_cuda_try_residual_rms(ggml_backend_cuda_context & ctx, ggml_cgra
         const char * value = getenv("GGML_HIP_PREFILL_RESIDUAL_MMQ");
         return !value || std::atoi(value) != 0;
     }();
+    void * f16 = nullptr;
+    static const bool f16_out = [] { const char * e = getenv("GGML_HIP_RESIDUAL_F16"); return !e || atoi(e) != 0; }();
+    static const bool f16_cache = [] { const char * e = getenv("GGML_HIP_MMDQ_F16_CACHE"); return !e || atoi(e) != 0; }();
+    if (f16_out && f16_cache && !moe && !quantized && add->ne[1] >= 64 && ctx.stream_context().concurrent_events.empty() &&
+            ggml_cuda_mmdq_layout(mul) == 0) {
+        int j = i+offset+3;
+        while (j < graph->n_nodes && ggml_cuda_is_view_or_noop(graph->nodes[j])) { ++j; }
+        const auto * next = j < graph->n_nodes ? graph->nodes[j] : nullptr;
+        if (next && next->op == GGML_OP_MUL_MAT && next->src[1] == mul &&
+                !ggml_cuda_should_use_mmq(next->src[0]->type, ggml_cuda_info().devices[ctx.device].cc, mul->ne[1], 0) &&
+                ggml_cuda_mmdq_rdna4_supported(next->src[0], mul, next)) {
+            hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+            CUDA_CHECK(hipStreamIsCapturing(ctx.stream(), &status));
+            if (status == hipStreamCaptureStatusNone) {
+                const int slot = (ctx.mmdq_cache.last + 1) % ggml_hip_mmq_cache::nslots;
+                f16 = ctx.mmdq_cache.reserve(slot, mul, 0, ggml_nbytes(mul)/2, ctx.stream());
+            }
+        }
+    }
     void * mmq_d4 = nullptr, * mmq_ds4 = nullptr;
-    if (mmq_out && !moe && !quantized && add->ne[1] >= 64 && ctx.mmvq_cache.enabled) {
+    if (mmq_out && !f16 && !moe && !quantized && add->ne[1] >= 64 && ctx.mmvq_cache.enabled) {
         const size_t nbytes = size_t(add->ne[1])*(add->ne[0]/128)*144 + 128*144;
         mmq_d4  = ctx.mmq_cache.reserve(0, mul, MMQ_Q8_1_DS_LAYOUT_D4,  nbytes, ctx.stream());
         mmq_ds4 = mmq_d4 ? ctx.mmq_cache.reserve(1, mul, MMQ_Q8_1_DS_LAYOUT_DS4, nbytes, ctx.stream()) : nullptr;
@@ -5046,7 +5065,7 @@ static int ggml_cuda_try_residual_rms(ggml_backend_cuda_context & ctx, ggml_cgra
         }
     }
     ggml_cuda_op_residual_rms(ctx, add, norm, weight, mul, first, gated_mul, quantized, mmq_d4, mmq_ds4,
-        moe ? moe->experts : nullptr, moe ? moe->weights : nullptr);
+        moe ? moe->experts : nullptr, moe ? moe->weights : nullptr, f16);
     return 2+offset;
 }
 #endif

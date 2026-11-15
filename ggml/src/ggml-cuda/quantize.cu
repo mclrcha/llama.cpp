@@ -395,7 +395,7 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
         float amax = fabsf(xi);
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, WARP_SIZE));
+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, WARP_SIZE));
         }
 
         const uint8_t e = compute_e8m0_scale(amax);
@@ -405,10 +405,10 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
 #if CUDART_VERSION >= 12080
         const float scaled_val = xi * inv_s;
 
-        const float val0 = __shfl_sync(0xFFFFFFFF, scaled_val, base, WARP_SIZE);
-        const float val1 = __shfl_sync(0xFFFFFFFF, scaled_val, base + 16, WARP_SIZE);
-        const float val2 = __shfl_sync(0xFFFFFFFF, scaled_val, base + 1, WARP_SIZE);
-        const float val3 = __shfl_sync(0xFFFFFFFF, scaled_val, base + 17, WARP_SIZE);
+        const float val0 = ggml_cuda_shfl(scaled_val, base, WARP_SIZE);
+        const float val1 = ggml_cuda_shfl(scaled_val, base + 16, WARP_SIZE);
+        const float val2 = ggml_cuda_shfl(scaled_val, base + 1, WARP_SIZE);
+        const float val3 = ggml_cuda_shfl(scaled_val, base + 17, WARP_SIZE);
 
         __nv_fp4x4_e2m1 fp4_packed(make_float4(val0, val1, val2, val3));
         packed[b] = *(char2 *) &fp4_packed;
@@ -416,10 +416,10 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
         // Fallback: manual FP4 conversion using LUT
         const uint8_t q_val = ggml_cuda_float_to_fp4_e2m1(xi, inv_s);
 
-        const uint8_t q_lo_0 = __shfl_sync(0xFFFFFFFF, q_val, base,      WARP_SIZE);
-        const uint8_t q_lo_1 = __shfl_sync(0xFFFFFFFF, q_val, base + 1,  WARP_SIZE);
-        const uint8_t q_hi_0 = __shfl_sync(0xFFFFFFFF, q_val, base + 16, WARP_SIZE);
-        const uint8_t q_hi_1 = __shfl_sync(0xFFFFFFFF, q_val, base + 17, WARP_SIZE);
+        const uint8_t q_lo_0 = ggml_cuda_shfl(q_val, base,      WARP_SIZE);
+        const uint8_t q_lo_1 = ggml_cuda_shfl(q_val, base + 1,  WARP_SIZE);
+        const uint8_t q_hi_0 = ggml_cuda_shfl(q_val, base + 16, WARP_SIZE);
+        const uint8_t q_hi_1 = ggml_cuda_shfl(q_val, base + 17, WARP_SIZE);
 
         char2 q;
         q.x = (q_hi_0 << 4) | q_lo_0;
@@ -512,7 +512,7 @@ static __global__ void quantize_mmq_q8_1(
     // Exchange max. abs. value between vals_per_scale/4 threads.
 #pragma unroll
     for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
     }
 
     float sum;
@@ -522,7 +522,7 @@ static __global__ void quantize_mmq_q8_1(
         // Calculate sums across vals_per_sum/4 threads.
 #pragma unroll
         for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+            sum += ggml_cuda_shfl_xor(sum, offset, WARP_SIZE);
         }
     }
 
@@ -814,13 +814,13 @@ static __global__ void quantize_mmq_norm_gate_128(const float * __restrict__ x, 
     for (int offset = 4; offset > 0; offset >>= 1) {
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            q[c] += __shfl_xor_sync(0xFFFFFFFF, q[c], offset, WARP_SIZE);
+            q[c] += ggml_cuda_shfl_xor(q[c], offset, WARP_SIZE);
         }
     }
     const float group = (q[0] + q[2]) + (q[1] + q[3]);
     // Across the 4 groups (the other 4 warps of the 256 thread block hold zeros).
-    const float pair  = group + __shfl_xor_sync(0xFFFFFFFF, group, 16, WARP_SIZE);
-    const float total = pair  + __shfl_xor_sync(0xFFFFFFFF, pair,   8, WARP_SIZE);
+    const float pair  = group + ggml_cuda_shfl_xor(group, 16, WARP_SIZE);
+    const float total = pair  + ggml_cuda_shfl_xor(pair,   8, WARP_SIZE);
     float scale;
     {
         // rms_norm_f32 divides by a runtime column count: keep the mean rounded before adding eps.
@@ -863,14 +863,14 @@ static __global__ void quantize_mmq_norm_gate_128(const float * __restrict__ x, 
     amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
     }
     float sum = 0.0f;
     if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
         sum = xi.x + xi.y + xi.z + xi.w;
 #pragma unroll
         for (int offset = 4; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+            sum += ggml_cuda_shfl_xor(sum, offset, WARP_SIZE);
         }
     }
     const float d_inv = 127.0f / amax;
@@ -987,7 +987,7 @@ static __global__ void quantize_mmq_silu_chunked(
         amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
         for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
         }
 
         float sum;
@@ -995,7 +995,7 @@ static __global__ void quantize_mmq_silu_chunked(
             sum = xi.x + xi.y + xi.z + xi.w;
 #pragma unroll
             for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-                sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+                sum += ggml_cuda_shfl_xor(sum, offset, WARP_SIZE);
             }
         }
 

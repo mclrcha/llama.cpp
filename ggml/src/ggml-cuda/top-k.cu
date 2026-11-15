@@ -131,7 +131,7 @@ static __global__ void top_k_tournament(
         int inclusive = count;
 #pragma unroll
         for (int delta = 1; delta < WAVE; delta *= 2) {
-            const int previous = __shfl_up_sync(0xffffffff, inclusive, delta, WAVE);
+            const int previous = ggml_cuda_shfl_up(inclusive, delta, WAVE);
             if (lane >= delta) {
                 inclusive += previous;
             }
@@ -163,8 +163,8 @@ static __global__ void top_k_tournament(
 
     const bool greater = valid && value.key > prefix;
     const bool equal = valid && value.key == prefix;
-    const uint32_t greater_mask = __ballot_sync(0xffffffffULL, greater);
-    const uint32_t equal_mask = __ballot_sync(0xffffffffULL, equal);
+    const uint32_t greater_mask = ggml_cuda_ballot(greater);
+    const uint32_t equal_mask = ggml_cuda_ballot(equal);
     if (lane == 0) {
         wave_counts[warp] = __popc(greater_mask);
         equal_counts[warp] = __popc(equal_mask);
@@ -321,10 +321,7 @@ static __global__ void top_k_radix_gather(
     constexpr int NBINS     = 1 << RADIX_BITS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = BLOCK_SIZE / warp_size;
-    using lane_mask_t = std::conditional_t<warp_size == 64, uint64_t, uint32_t>;
-    // HIP requires a 64-bit mask also for a 32-wide warp
-    constexpr uint64_t ballot_mask = ~(lane_mask_t) 0;
-    const auto popc = [](const lane_mask_t mask) {
+    const auto popc = [](const ggml_cuda_thread_mask_t mask) {
         if constexpr (warp_size == 64) {
             return __popcll(mask);
         } else {
@@ -386,8 +383,8 @@ static __global__ void top_k_radix_gather(
         const int64_t col    = tile + lane;
         const bool    is_tie = col < warp_end && top_k_float_to_ordered(row_src[col]) == threshold;
 
-        const lane_mask_t ties    = (lane_mask_t) __ballot_sync(ballot_mask, is_tie);
-        const int         tie_pos = pos + popc(ties & (((lane_mask_t) 1 << lane) - 1));
+        const ggml_cuda_thread_mask_t ties = ggml_cuda_ballot(is_tie);
+        const int tie_pos = pos + popc(ties & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
         if (is_tie && tie_pos < pos_end) {
             row_dst[k - rank + tie_pos] = col;
         }

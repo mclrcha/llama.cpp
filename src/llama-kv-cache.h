@@ -249,6 +249,7 @@ public:
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // prefill mask of a single causal sequence: outside the cells of the ubatch every row is the same, so the mask is
     // one base row plus the causal block of those cells. returns the first cell of the block (n_tail cells), or -1 when
@@ -459,6 +460,7 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // see llama_kv_cache::kq_mask_tail()
     int64_t kq_mask_tail(const llama_ubatch * ubatch, bool causal_attn, int64_t & n_tail) const;

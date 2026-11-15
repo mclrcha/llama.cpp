@@ -569,8 +569,8 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
                 part += sA[t*(C + 4) + 4*m + p] * xs[m];
             }
         }
-        part += __shfl_xor_sync(0xFFFFFFFF, part, 1, WARP_SIZE);
-        part += __shfl_xor_sync(0xFFFFFFFF, part, 2, WARP_SIZE);
+        part += ggml_cuda_shfl_xor(part, 1, WARP_SIZE);
+        part += ggml_cuda_shfl_xor(part, 2, WARP_SIZE);
         if (t > col && (t % 4) == p) {
             xs[t/4] = -part;
         }
@@ -699,7 +699,7 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
                     kv += S[b].x[l] * k_t[16*b + ihalf + l];
                 }
             }
-            kv += __shfl_xor_sync(0xFFFFFFFF, kv, 16, WARP_SIZE);
+            kv += ggml_cuda_shfl_xor(kv, 16, WARP_SIZE);
             const float delta = (v[seq*sv3 + t*sv2 + h*sv1 + J0 + j] - g_val*kv) * beta_val;
             float o = 0.0f;
 #pragma unroll
@@ -710,7 +710,7 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
                     o += S[b].x[l] * q_t[16*b + ihalf + l];
                 }
             }
-            o += __shfl_xor_sync(0xFFFFFFFF, o, 16, WARP_SIZE);
+            o += ggml_cuda_shfl_xor(o, 16, WARP_SIZE);
             if (lane < 16) {
                 dst[((int64_t(seq)*n_tokens + t)*H + h)*D + J0 + j] = o * scale;
             }

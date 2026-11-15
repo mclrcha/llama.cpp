@@ -1030,13 +1030,13 @@ static __global__ void residual_rms_f32(const float * a, const float * b, const 
             // block sum ((v0+v1)+v2)+v3 per 4 values, then a butterfly over the 8 groups of the 32 value block.
             const int lane = tid % 32;
             const float amax = warp_reduce_max<32>(fabsf(value));
-            const float n1 = __shfl_xor_sync(0xFFFFFFFF, value, 1, 32);
-            const float n2 = __shfl_xor_sync(0xFFFFFFFF, value, 2, 32);
-            const float n3 = __shfl_xor_sync(0xFFFFFFFF, value, 3, 32);
+            const float n1 = ggml_cuda_shfl_xor(value, 1, 32);
+            const float n2 = ggml_cuda_shfl_xor(value, 2, 32);
+            const float n3 = ggml_cuda_shfl_xor(value, 3, 32);
             float bsum = value + n1 + n2 + n3;
-            bsum += __shfl_xor_sync(0xFFFFFFFF, bsum, 16, 32);
-            bsum += __shfl_xor_sync(0xFFFFFFFF, bsum,  8, 32);
-            bsum += __shfl_xor_sync(0xFFFFFFFF, bsum,  4, 32);
+            bsum += ggml_cuda_shfl_xor(bsum, 16, 32);
+            bsum += ggml_cuda_shfl_xor(bsum,  8, 32);
+            bsum += ggml_cuda_shfl_xor(bsum,  4, 32);
             const float d_inv = 127.0f / amax;
             const int8_t q = roundf(value*d_inv);
             const float d = 1.0f / d_inv;

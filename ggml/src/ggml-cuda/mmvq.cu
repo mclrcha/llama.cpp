@@ -1675,8 +1675,8 @@ mul_mat_vec_q_mixed_rdna4(const void * up, const void * gate, const block_q8_1 *
         for (int t = 0; t < n_tokens; ++t) {
             const float ur = warp_reduce_sum<32>(u[t]);
             const float gr = warp_reduce_sum<32>(g[t]);
-            const float uv = __shfl_sync(0xffffffff, ur, 0, 32);
-            const float gv = __shfl_sync(0xffffffff, gr, 0, 32);
+            const float uv = ggml_cuda_shfl(ur, 0, 32);
+            const float gv = ggml_cuda_shfl(gr, 0, 32);
             if (lane == t) { up_value = uv; gate_value = gv; }
         }
         if (lane < n_tokens) {
@@ -2178,7 +2178,7 @@ static __global__ void gdn_gates_q8(const block_q8_0 * alpha, const block_q8_0 *
     for (int t = 0; t < tokens; ++t) {
         const float sum = warp_reduce_sum<32>(sums[t]);
         // The original MMVQ writes lane0 for every token.
-        const float original = __shfl_sync(0xffffffff, sum, 0, 32);
+        const float original = ggml_cuda_shfl(sum, 0, 32);
         if (lane == t) { value = original; }
     }
     if (lane < tokens) {

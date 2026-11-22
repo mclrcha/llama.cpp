@@ -533,7 +533,7 @@ void ggml_cuda_mul_mat_q(
 
 #if defined(GGML_USE_HIP)
     // Row tiles innermost with the tile_spec list in grid y: the order validated on RDNA4 for the fork's earlier MoE tile
-    // list (GGML_HIP_MMQ_IDS_TILES=0: upstream order, column tiles innermost).
+    // list (GGML_HIP_MMQ_IDS_TILES=0: column tiles innermost).
     static const bool rows_inner = [] {
         const char * value = getenv("GGML_HIP_MMQ_IDS_TILES");
         return !value || std::atoi(value) != 0;
@@ -620,7 +620,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 #endif //GGML_CUDA_FORCE_MMQ
 
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
-        return !fp16_mma_hardware_available(cc) || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
+        return !fp16_mma_hardware_available(cc) || ne11 < MMQ_DP4A_MAX_BATCH_SIZE || n_experts > 0;
     }
 
     if (amd_mfma_available(cc)) {

@@ -2500,11 +2500,15 @@ common_state_pool & state_pool() {
 }
 
 constexpr size_t state_large_size = 4u << 20;
+constexpr size_t state_alignment = size_t{2} << 20;
 }
 
 void * common_state_alloc(size_t size) {
 #if defined(__linux__)
     if (size >= state_large_size) {
+        if (size > SIZE_MAX - (state_alignment - 1)) {
+            throw std::bad_alloc();
+        }
         auto & pool = state_pool();
         {
             std::lock_guard<std::mutex> lock(pool.mutex);
@@ -2518,7 +2522,8 @@ void * common_state_alloc(size_t size) {
                 }
             }
         }
-        const size_t len = GGML_PAD(size, 2u << 20);
+        // The padding mask must be size_t to preserve allocations larger than 4 GiB.
+        const size_t len = GGML_PAD(size, state_alignment);
         void * ptr = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (ptr == MAP_FAILED) {
             throw std::bad_alloc();

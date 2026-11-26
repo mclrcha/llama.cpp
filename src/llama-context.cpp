@@ -201,6 +201,12 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 
+    // Snapshot rollback enables the HIP state/conv fusions for single-sequence contexts.
+    // Keep replay for multiple sequences, whose batch shapes can change the snapshot numerics.
+    if (const char * value = getenv("LLAMA_RS_REPLAY")) {
+        cparams.rs_replay = cparams.rs_replay && (atoi(value) != 0 || cparams.n_seq_max != 1);
+    }
+
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
     cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;

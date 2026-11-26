@@ -442,6 +442,17 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
     }
+    // VEGA20 devices are the only devices with dense MMQ -> ggml_cuda_should_use_mmq()
+    if (cc == GGML_CUDA_CC_VEGA20) {
+        switch (type) { // tuned on MI50 (gfx906)
+            case GGML_TYPE_Q4_K:
+                return ne11 <= 7;
+            case GGML_TYPE_NVFP4:
+                return ne11 <= 6;
+            default:
+                return ne11 <= MMVQ_MAX_BATCH_SIZE;
+        }
+    }
     return ne11 <= MMVQ_MAX_BATCH_SIZE;
 }
 
@@ -1905,7 +1916,7 @@ static __global__ void mul_mat_vec_q_indexed_rows(
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
-    GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
@@ -1924,7 +1935,6 @@ void ggml_cuda_mul_mat_vec_q(
 
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
 
-    const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
 
@@ -2018,7 +2028,7 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
 #if defined(GGML_USE_HIP)
@@ -2278,7 +2288,7 @@ void ggml_cuda_gdn_gates_q8(ggml_backend_cuda_context & ctx,
     bool reuse = false;
     char * quantized = cached ? cache.acquire(input, reuse) : temporary.alloc(bytes);
     if (!reuse) {
-        quantize_row_q8_1_cuda(static_cast<const float *>(input->data), quantized,
+        quantize_row_q8_1_cuda(input->data,input->type, quantized,
             5120, input->nb[1]/sizeof(float), input->nb[2]/sizeof(float), input->nb[3]/sizeof(float),
             5120, tokens, 1, 1, ctx.stream());
     }
@@ -2342,7 +2352,7 @@ void ggml_cuda_moe_down_reduce(ggml_backend_cuda_context & ctx, const ggml_tenso
     bool reuse = false;
     char * q = cache.acquire(input, reuse);
     if (!reuse) {
-        quantize_row_q8_1_cuda(static_cast<const float *>(input->data), q,
+        quantize_row_q8_1_cuda(input->data,input->type, q,
             512, 512, 4096, 4096, 512, 8, 1, 1, ctx.stream());
     }
     GGML_ASSERT(bytes <= cache.capacity);
@@ -2398,7 +2408,7 @@ void ggml_cuda_q8_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_te
     if(n_tokens>1) {
         // Same kernel and geometry as two separate matrix-vector products of the batch.
         if(!reuse) {
-            quantize_row_q8_1_cuda(static_cast<const float *>(input->data),q,
+            quantize_row_q8_1_cuda(input->data,input->type,q,
                 2048,2048,2048*n_tokens,2048*n_tokens,2048,n_tokens,1,1,ctx.stream());
         }
         static const bool batch_row1=[] { const char * v=std::getenv("GGML_HIP_Q8_BATCH_ROW1"); return !v || std::atoi(v)!=0; }();
@@ -2424,7 +2434,7 @@ void ggml_cuda_q8_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_te
         return;
     }
     if(!reuse) {
-        quantize_row_q8_1_cuda(static_cast<const float *>(input->data),q,
+        quantize_row_q8_1_cuda(input->data,input->type,q,
             2048,2048,2048,2048,2048,1,1,1,ctx.stream());
     }
     const ggml_cuda_kernel_launch_params params(dim3((a->ne[0]+b->ne[0])/8),dim3(32,4),0,ctx.stream());

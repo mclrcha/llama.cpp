@@ -209,37 +209,34 @@ static __device__ __forceinline__ D rope_store_cast(float v) {
     return ggml_cuda_cast<D>(v);
 }
 
-// M-RoPE: the position of the section that rotated pair iw/2 belongs to, times theta_scale^(iw/2)
-static __device__ __forceinline__ float rope_multi_theta_base(
-        const int32_t * pos, const int i2, const int ne02, const int iw, const float theta_scale,
+static __device__ __forceinline__ int rope_mrope_pos_idx(
+        const int iw, const int channel, const int nchannels,
         const mrope_sections sections, const bool is_imrope) {
     const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
-    const int sec_w = sections.v[1] + sections.v[0];
-    const int sector = (iw / 2) % sect_dims;
+    const int sec_w     = sections.v[1] + sections.v[0];
+    const int sector    = (iw / 2) % sect_dims;
 
-    float theta_base = 0.0;
     if (is_imrope) {
-        if (sector % 3 == 1 && sector < 3 * sections.v[1]) {         // h
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
-        } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {  // w
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
-        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {  // t
-            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
+        if (sector % 3 == 1 && sector < 3 * sections.v[1]) {
+            return channel + nchannels * 1;
+        } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
+            return channel + nchannels * 2;
+        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
+            return channel;
         } else {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
+            return channel + nchannels * 3;
         }
     } else {
         if (sector < sections.v[0]) {
-            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
-        } else if (sector >= sections.v[0] && sector < sec_w) {
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
-        } else if (sector >= sec_w && sector < sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
-        } else if (sector >= sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
+            return channel;
+        } else if (sector < sec_w) {
+            return channel + nchannels * 1;
+        } else if (sector < sec_w + sections.v[2]) {
+            return channel + nchannels * 2;
+        } else {
+            return channel + nchannels * 3;
         }
     }
-    return theta_base;
 }
 
 template <bool forward, bool has_ff, typename T, typename D>
@@ -303,7 +300,7 @@ static __global__ void rope_multi(const T *            x,
 
     const int iw = i0 - n_offs; // relative idx
 
-    const float theta_base = rope_multi_theta_base(pos, i2, ne02, iw, theta_scale, sections, is_imrope);
+    const float theta_base = pos[rope_mrope_pos_idx(iw, i2, ne02, sections, is_imrope)] * powf(theta_scale, iw / 2.0f);
 
     const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
 
@@ -845,7 +842,7 @@ static __device__ __forceinline__ void rms_norm_mul_rope_f32_row(RMS_NORM_MUL_RO
         }
 
         // mrope: 0 = none, 1 = M-RoPE, 2 = interleaved M-RoPE; same theta as rope_multi (n_offs == 0)
-        const float theta_base  = mrope ? rope_multi_theta_base(pos, channel, nchannels, i0, theta_scale, sections, mrope == 2) :
+        const float theta_base  = mrope ? pos[rope_mrope_pos_idx(i0, channel, nchannels, sections, mrope == 2)] * powf(theta_scale, i0/2.0f) :
             pos[channel]*powf(theta_scale, i0/2.0f);
         const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
 

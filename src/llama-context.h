@@ -286,6 +286,13 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    enum class reserve_input { tokens, host_features, device_rows };
+
+    ggml_cgraph * graph_reserve_pp(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs,
+            const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+    ggml_cgraph * graph_reserve_input(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs,
+            const llama_memory_context_i * mctx, bool split_only, size_t * sizes, reserve_input input);
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(

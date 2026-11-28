@@ -437,7 +437,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
             alignas(16) half2 values[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                // Pack two biased bytes as FP16 mantissas, then subtract their exact common offset.
+                uint16_t bytes;
+                ggml_cuda_memcpy_1<2>(&bytes, qs + j);
+                const uint32_t bits = __byte_perm(bytes ^ 0x8080u, 0x64646464u, 0x4140);
+                half2 biased;
+                ggml_cuda_memcpy_1<4>(&biased, &bits);
+                values[j] = __hmul2(__hsub2(biased, __float2half2_rn(1152.0f)), scale);
+#else
                 values[j] = __hmul2(make_half2(qs[j].x, qs[j].y), scale);
+#endif
             }
             ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile_KV, row*stride_tile + col*4, row), values);
         }

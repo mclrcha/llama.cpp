@@ -265,6 +265,11 @@ static void dequantize_block_cont_cuda(const void * __restrict__ vx, dst_t * __r
 }
 
 static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * __restrict__ y, const int64_t k, cudaStream_t stream) {
+    // A Q8_0 view can start on a half-word. The vectorized converter loads int words.
+    if (reinterpret_cast<uintptr_t>(vx) % alignof(int) != 0) {
+        dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>(vx, y, k, stream);
+        return;
+    }
     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
         const bool need_check = false;

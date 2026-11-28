@@ -2191,10 +2191,17 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8) {
         const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
+        const auto fits_packed_layout = [](const ggml_tensor * t, size_t last_head) {
+            // The MMA kernel takes a signed 32-bit row stride and multiplies head * stride in 32 bits.
+            return t->nb[1] <= INT32_MAX && t->nb[2] <= size_t(INT32_MAX) / last_head &&
+                reinterpret_cast<uintptr_t>(t->data) % alignof(half2) == 0 &&
+                t->nb[1] % sizeof(half2) == 0 && t->nb[2] % alignof(half2) == 0 &&
+                (t->ne[3] == 1 || t->nb[3] % alignof(half2) == 0);
+        };
         if (cc == GGML_CUDA_CC_BLACKWELL && q->ne[1] >= 5 && q->ne[1] <= 8 && q->ne[2] == 24 && k->ne[2] == 4 &&
                 k->ne[1] >= 8192 && k->ne[1] % FATTN_KQ_STRIDE == 0 && !dst->src[5] && dst->src[3] &&
                 k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && logit_softcap == 0.0f &&
-                k->nb[1] % sizeof(half2) == 0 && v->nb[1] % sizeof(half2) == 0 &&
+                fits_packed_layout(k, k->ne[2] - 1) && fits_packed_layout(v, k->ne[2] - 1) &&
                 nbatch_K2 == 128 && nbatch_V2 == 128 && nstages == 2 &&
                 !ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
             fattn_kernel_t kernel = flash_attn_ext_f16<256, 256, 8, 8, false, false, false, true>;

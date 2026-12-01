@@ -236,7 +236,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     if constexpr (DKQ == 256 && DV == 256) {
         if (cc == GGML_CUDA_CC_BLACKWELL && use_gqa_opt && gqa_ratio == 6 &&
                 Q->ne[1] >= 128 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
-            if (std::getenv("LAB_UMA_CABECA")) {
+            if (ggml_cuda_env_flag("LAB_UMA_CABECA")) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1>(ctx, dst);
                 return;
             }

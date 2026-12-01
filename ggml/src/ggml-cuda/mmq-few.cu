@@ -893,7 +893,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
-    if (!has_ids && type == GGML_TYPE_IQ4_XS && cc == GGML_CUDA_CC_BLACKWELL && std::getenv("LAB_IQ4_FEW")) {
+    if (!has_ids && type == GGML_TYPE_IQ4_XS && cc == GGML_CUDA_CC_BLACKWELL && ggml_cuda_env_flag("LAB_IQ4_FEW")) {
         return 3;
     }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090

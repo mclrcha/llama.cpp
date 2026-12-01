@@ -175,6 +175,14 @@ struct common_sampler {
     std::mt19937 rng;
     int prefilter_rank = 0;
 
+    // XTC can advance the active view into the candidates buffer.
+    void restore_candidate_view(const common_sampler & src) {
+        cur_p = src.cur_p;
+        if (cur_p.data) {
+            cur_p.data = cur.data() + (src.cur_p.data - src.cur.data());
+        }
+    }
+
     void reset() {
         prev.clear();
 
@@ -509,7 +517,8 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
-    if (std::getenv("LAB_TOPK_CPU") && !grmr && !params.backend_sampling && params.mirostat == 0 &&
+    const char * topk_env = std::getenv("LAB_TOPK_CPU");
+    if (topk_env && std::atoi(topk_env) != 0 && !grmr && !params.backend_sampling && params.mirostat == 0 &&
             params.top_k > 0 && params.top_k <= 128 &&
             std::all_of(params.logit_bias.begin(), params.logit_bias.end(), [](const llama_logit_bias & b) { return b.bias == -INFINITY; })) {
         // With k+s scores from the prefix, at least k survive even if every suppression hits it.
@@ -601,17 +610,19 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * clone = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur_p   = */ {},
         /* .rng     = */ gsmpl->rng,
         /* .prefilter_rank = */ gsmpl->prefilter_rank,
     };
+    clone->restore_candidate_view(*gsmpl);
+    return clone;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -629,8 +640,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->params     = src->params;
     dst->prev       = src->prev;
     dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->restore_candidate_view(*src);
     dst->rng        = src->rng;
     dst->prefilter_rank = src->prefilter_rank;
     dst->t_total_us = src->t_total_us;

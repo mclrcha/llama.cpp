@@ -410,7 +410,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             std::strcmp(blas_type, ggml_type_name(type)) == 0) {
         return false;
     }
-    if (cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 128 && !n_experts && std::getenv("LAB_CUBLAS_PP")) {
+    if (cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 128 && !n_experts && ggml_cuda_env_flag("LAB_CUBLAS_PP")) {
         return false;
     }
 

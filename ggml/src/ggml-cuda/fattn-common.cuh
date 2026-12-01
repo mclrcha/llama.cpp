@@ -1257,7 +1257,7 @@ void launch_fattn(
 
             // Experimental schedule for the dense Qwen attention shapes on SM120.
             if (cc == GGML_CUDA_CC_BLACKWELL && DV == 256 && Q->ne[2] == 24 && K->ne[2] == 4 &&
-                    !use_sparse && Q->ne[1] >= 128 && K->ne[1] >= 4096 && std::getenv("LAB_ALINHAR_FA")) {
+                    !use_sparse && Q->ne[1] >= 128 && K->ne[1] >= 4096 && ggml_cuda_env_flag("LAB_ALINHAR_FA")) {
                 const int groups = std::max(1, (nblocks_stream_k_raw + ntiles_dst/2)/ntiles_dst);
                 blocks_num.x = std::min(groups, ntiles_KV)*ntiles_dst;
             }

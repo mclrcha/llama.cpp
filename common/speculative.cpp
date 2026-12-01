@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-dflash2-probs.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1592,7 +1593,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const float f = selection ? std::strtof(selection, nullptr) : 1.0f;
                 return std::isfinite(f) && f >= 0.1f && f <= 3.f ? f : 1.0f;
             }();
-            const float temp = sample ? dp.temp * factor : 1.0f;
+            static const float proposal_min_p = [] {
+                const char * text = std::getenv("LAB_Q_MINP");
+                const float value = text ? std::strtof(text, nullptr) : 0.0f;
+                return value >= 0.0f && value <= 1.0f ? value : 0.0f;
+            }();
 
             if (sample && dflash2_seed[seq_id] != dp.seed) {
                 dflash2_seed[seq_id] = dp.seed;
@@ -1611,36 +1616,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
-                    // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
-                    probs.resize(top_k);
-                    float sum = 0.0f;
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
-                        sum += probs[k];
-                    }
-                    // A proposal can put zero mass on a token. The verifier then keeps
-                    // the target's full mass on it when drawing from the residual.
-                    static const float proposal_min_p = [] {
-                        const char * text = std::getenv("LAB_Q_MINP");
-                        const float value = text ? std::strtof(text, nullptr) : 0.0f;
-                        return value >= 0.0f && value <= 1.0f ? value : 0.0f;
-                    }();
-                    if (sample && proposal_min_p > 0.0f) {
-                        sum = 0.0f;
-                        for (auto & prob : probs) {
-                            if (prob < proposal_min_p) {
-                                prob = 0.0f;
-                            }
-                            sum += prob;
-                        }
-                    }
-                    if (1.0f / sum < params.p_min) {
-                        break;
-                    }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
-                    }
+                if ((params.p_min > 0.0f || sample) &&
+                        !common_dflash2_proposal_probs(scores, top_k, predecessor, sample ? dp.temp : 1.0f,
+                            sample ? factor : 1.0f, params.p_min, sample ? proposal_min_p : 0.0f, probs)) {
+                    break;
                 }
                 if (sample) {
                     // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable

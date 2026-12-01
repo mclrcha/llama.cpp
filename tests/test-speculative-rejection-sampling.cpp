@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "speculative-dflash2-probs.h"
 #include "llama.h"
 #include "common.h"
 #include "arg.h"
@@ -7,9 +8,64 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <random>
 #include <unordered_map>
+
+static bool test_dflash2_proposals() {
+    const float tail = std::log(0.04f);
+    const float scores[] = {0.0f, tail, tail, tail};
+    const float large = std::numeric_limits<float>::max();
+    const float extreme[] = {0.0f, -large};
+    const float tiny = std::numeric_limits<float>::denorm_min();
+    const float unusable[] = {-INFINITY, -INFINITY};
+    std::vector<float> q;
+    if (common_dflash2_proposal_probs(scores, 4, 0, 1.0f, 1.0f, 0.9f, 0.05f, q) ||
+            !common_dflash2_proposal_probs(scores, 4, 0, 1.0f, 1.0f, 0.8f, 0.05f, q) ||
+            q != std::vector<float>({1, 0, 0, 0})) {
+        return false;
+    }
+    if (!common_dflash2_proposal_probs(scores, 4, 0, tiny, 0.45f, 0, 0, q) ||
+            q != std::vector<float>({1, 0, 0, 0})) {
+        return false;
+    }
+    if (!common_dflash2_proposal_probs(extreme, 2, 0, large, 2.0f, 0, 0, q) ||
+            !(std::abs(q[0] - 1.0 / (1.0 + std::exp(-0.5))) < 1e-6) ||
+            !(std::abs(q[0] + q[1] - 1.0f) < 1e-6f)) {
+        return false;
+    }
+    return !common_dflash2_proposal_probs(unusable, 2, 0, 1, 1, 0, 0, q);
+}
+
+// XTC can advance the active candidates inside the sampler's backing vector.
+static bool test_snapshot_candidates(llama_model * model, llama_context * ctx) {
+    common_params_sampling params;
+    params.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_XTC };
+    params.seed = 18;
+    params.top_k = 8;
+    params.min_keep = 1;
+    params.xtc_probability = 1.0f;
+    params.xtc_threshold = 0.0f;
+    common_sampler_ptr src(common_sampler_init(model, params));
+    common_sampler_sample(src.get(), ctx, -1);
+    const auto * active = common_sampler_get_candidates(src.get(), false);
+    common_sampler_ptr clone(common_sampler_clone(src.get()));
+    common_sampler_ptr copy(common_sampler_init(model, params));
+    common_sampler_copy(src.get(), copy.get());
+    bool ok = active->size == 1;
+    for (auto * smpl : { clone.get(), copy.get() }) {
+        const auto * snapshot = common_sampler_get_candidates(smpl, false);
+        const bool independent = snapshot->data != active->data;
+        const bool same = snapshot->size == 1 && snapshot->data[0].id == active->data[0].id &&
+                snapshot->data[0].logit == active->data[0].logit && snapshot->selected == active->selected;
+        if (!independent || !same) {
+            LOG_ERR("%s: %s independent=%d same=%d\n", __func__, smpl == clone.get() ? "clone" : "copy", independent, same);
+            ok = false;
+        }
+    }
+    return ok;
+}
 
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
@@ -32,6 +88,10 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     common_batch batch = common_batch_get_one(ctx_tgt, prompt);
     if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
         LOG_ERR("failed to decode the test prompt\n");
+        return 1;
+    }
+
+    if (!test_dflash2_proposals() || !test_snapshot_candidates(model_tgt, ctx_tgt)) {
         return 1;
     }
 

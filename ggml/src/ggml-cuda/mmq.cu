@@ -1,3 +1,4 @@
+#include <cstring>
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
@@ -138,7 +139,14 @@ static int ggml_cuda_mmq_get_J_best(
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    static const int width_limit = [] {
+        const char * text = std::getenv("LAB_MMQ_WIDTH");
+        const int width = text ? std::atoi(text) : 128;
+        return width == 64 || width == 96 ? width : 128;
+    }();
+    const int limit = cc == GGML_CUDA_CC_BLACKWELL && ncols >= 128 ? width_limit : 128;
+
+    for (int J = 8; J <= limit && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -396,6 +404,15 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
+
+    static const char * blas_type = std::getenv("LAB_BLAS_TYPE");
+    if (blas_type && cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 128 && !n_experts &&
+            std::strcmp(blas_type, ggml_type_name(type)) == 0) {
+        return false;
+    }
+    if (cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 128 && !n_experts && std::getenv("LAB_CUBLAS_PP")) {
+        return false;
+    }
 
     bool mmq_supported;
 

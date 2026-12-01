@@ -1245,6 +1245,22 @@ void launch_fattn(
                 : nblocks_stream_k_raw;
 
             blocks_num.x = nblocks_stream_k;
+            static const int waves = [] {
+                const char * value = std::getenv("LAB_KV_WAVES");
+                return value ? std::max(1, std::min(8, std::atoi(value))) : 1;
+            }();
+            if (waves > 1 && cc == GGML_CUDA_CC_BLACKWELL && DV == 256 && Q->ne[2] == 24 &&
+                    K->ne[2] == 4 && !use_sparse && Q->ne[1] >= 3 && Q->ne[1] <= 8 && K->ne[1] >= 8192) {
+                const int groups = std::max(1, nblocks_stream_k_raw/ntiles_dst);
+                blocks_num.x = std::min(groups*waves, ntiles_KV)*ntiles_dst;
+            }
+
+            // Experimental schedule for the dense Qwen attention shapes on SM120.
+            if (cc == GGML_CUDA_CC_BLACKWELL && DV == 256 && Q->ne[2] == 24 && K->ne[2] == 4 &&
+                    !use_sparse && Q->ne[1] >= 128 && K->ne[1] >= 4096 && std::getenv("LAB_ALINHAR_FA")) {
+                const int groups = std::max(1, (nblocks_stream_k_raw + ntiles_dst/2)/ntiles_dst);
+                blocks_num.x = std::min(groups, ntiles_KV)*ntiles_dst;
+            }
         }
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.

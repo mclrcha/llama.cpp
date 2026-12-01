@@ -74,6 +74,14 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         // optional interleaved sliding-window attention with per-layer pattern array.
         // DFlash has a single rope, so the SWA rope == main rope.
         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        if (variant == VARIANT_DFLASH2) {
+            const char * text = std::getenv("LAB_DRAFT_WINDOW");
+            const int window = text ? std::atoi(text) : 0;
+            if (window >= 128 && (window % 128) == 0) {
+                hparams.n_swa = std::min(hparams.n_swa, static_cast<uint32_t>(window));
+            }
+        }
+
         ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
         hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
         hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;

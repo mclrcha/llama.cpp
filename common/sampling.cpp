@@ -8,6 +8,11 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
+
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -109,6 +114,50 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// Only discard tokens that cannot enter top-k after the upcoming suppressions.
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2")))
+static bool collect_top_k_candidates(const float * logits, int count, int rank, std::vector<llama_token_data> & cur) {
+    constexpr int prefix = 2048;
+    if (count < 4*prefix || rank <= 0 || rank >= prefix) {
+        return false;
+    }
+    std::array<float, prefix> scores;
+    std::copy_n(logits, prefix, scores.begin());
+    if (std::any_of(scores.begin(), scores.end(), [](float v) { return std::isnan(v); })) {
+        return false;
+    }
+    std::nth_element(scores.begin(), scores.begin() + rank - 1, scores.end(), std::greater<float>());
+    const float cutoff = scores[rank - 1];
+    const __m256 threshold = _mm256_set1_ps(cutoff);
+    cur.resize(prefix);
+    for (int i = 0; i < prefix; ++i) {
+        cur[i] = {i, logits[i], 0.0f};
+    }
+    int i = prefix;
+    for (; i + 8 <= count; i += 8) {
+        const auto values = _mm256_loadu_ps(logits + i);
+        const int keep = _mm256_movemask_ps(_mm256_cmp_ps(values, threshold, _CMP_NLT_UQ));
+        for (unsigned m = keep; m; m &= m - 1) {
+            const int id = i + __builtin_ctz(m);
+            if (std::isnan(logits[id])) {
+                return false;
+            }
+            cur.push_back({id, logits[id], 0.0f});
+        }
+    }
+    for (; i < count; ++i) {
+        if (std::isnan(logits[i])) {
+            return false;
+        }
+        if (logits[i] >= cutoff) {
+            cur.push_back({i, logits[i], 0.0f});
+        }
+    }
+    return true;
+}
+#endif
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -124,6 +173,7 @@ struct common_sampler {
 
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
+    int prefilter_rank = 0;
 
     void reset() {
         prev.clear();
@@ -156,6 +206,14 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+#if defined(__x86_64__) && defined(__GNUC__)
+            if (prefilter_rank && __builtin_cpu_supports("avx2") &&
+                    common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
+                    collect_top_k_candidates(logits, n_vocab, prefilter_rank, cur)) {
+                cur_p = { cur.data(), cur.size(), -1, false };
+                return;
+            }
+#endif
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -451,6 +509,25 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    if (std::getenv("LAB_TOPK_CPU") && !grmr && !params.backend_sampling && params.mirostat == 0 &&
+            params.top_k > 0 && params.top_k <= 128 &&
+            std::all_of(params.logit_bias.begin(), params.logit_bias.end(), [](const llama_logit_bias & b) { return b.bias == -INFINITY; })) {
+        // With k+s scores from the prefix, at least k survive even if every suppression hits it.
+        int32_t n_suppress = 0;
+        llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        for (auto op : params.samplers) {
+            if (op == COMMON_SAMPLER_TYPE_TOP_K) {
+                result->prefilter_rank = params.top_k + n_suppress + (int) params.logit_bias.size();
+                break;
+            }
+            if ((op == COMMON_SAMPLER_TYPE_PENALTIES && params.penalty_repeat == 1.0f && params.penalty_present == 0.0f && params.penalty_freq == 0.0f) ||
+                    (op == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier == 0.0f) ||
+                    (op == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma <= 0.0f)) {
+                continue;
+            }
+            break;
+        }
+    }
     return result;
 }
 
@@ -533,6 +610,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .prefilter_rank = */ gsmpl->prefilter_rank,
     };
 }
 
@@ -554,6 +632,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->prefilter_rank = src->prefilter_rank;
     dst->t_total_us = src->t_total_us;
 }
 

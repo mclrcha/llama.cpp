@@ -1543,8 +1543,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
-    // Four DFlash2 proposals plus the anchor: the R9700 MMVQ path is faster on these Qwen projections.
-    if (GGML_CUDA_CC_IS_RDNA4(cc) && !ids && ncols <= 5 && (src0->ne[0] == 5120 || src0->ne[1] == 5120)) {
+    // Keep the R9700 Qwen projection paths for draft verification and short chat prefill.
+    // MMQ-few on a 14-token prompt segment changes the target logits before drafting starts.
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && !ids && ncols <= 16 && (src0->ne[0] == 5120 || src0->ne[1] == 5120)) {
         return false;
     }
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);

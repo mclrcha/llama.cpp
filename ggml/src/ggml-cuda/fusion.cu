@@ -385,6 +385,11 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     }
 
     if (mode & GGML_ROPE_TYPE_MROPE) {
+        // Fusing the normalization changes the FP32 reduction order for multi-axis RoPE.
+        static const bool disable_mrope_norm_fusion = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MROPE_NORM_FUSION");
+        if (disable_mrope_norm_fusion) {
+            return false;
+        }
         int sections[4];
         memcpy(sections, (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
         const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];

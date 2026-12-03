@@ -528,7 +528,13 @@ struct ggml_cuda_unroll<1> {
 template<typename T, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #if defined(GGML_USE_HIP)
-    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
+#if defined(__gfx1201__)
+    // Keep the FP32 reduction order of the R9700 kernels used by DFlash2.
+    constexpr bool use_dpp = !std::is_same_v<T, float>;
+#else
+    constexpr bool use_dpp = true;
+#endif
+    if constexpr (use_dpp && width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
         if constexpr (width >= 4) {

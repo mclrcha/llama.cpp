@@ -18,6 +18,8 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+bool ggml_cuda_is_causal_mask_first_query(const ggml_tensor * dst);
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -1028,11 +1030,11 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = VKQ_numerator / VKQ_denominator;
 }
 
-template <int DV, int ncols1, int ncols2>
+template <int DV, int ncols1, int ncols2, typename Kernel = fattn_kernel_t, typename... Extra>
 void launch_fattn(
-    ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+    ggml_backend_cuda_context & ctx, ggml_tensor * dst, Kernel fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const Extra &... extra
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1170,7 +1172,11 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
-    const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+    // The scan reads whole query tiles and uses one physical mask slice per query batch.
+    // The attention kernels themselves also support a partial tile and a broadcast mask.
+    const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 &&
+        Q->ne[1] % ncols1 == 0 && mask->ne[1] >= Q->ne[1] && mask->ne[3] == Q->ne[3] &&
+        (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -1181,7 +1187,21 @@ void launch_fattn(
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
         const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
 
-        KV_max.alloc(ne_KV_max);
+        if constexpr (DV == 256 && ncols1 == 32 && ncols2 == 2) {
+            KV_max.alloc(ne_KV_max + 1);
+            const auto * first = dst->src[8];
+            if (!kv_rows && Q->ne[3] == 1 && first && mask->op == GGML_OP_CUSTOM &&
+                first == mask->src[0] && ggml_cuda_is_causal_mask_first_query(mask) &&
+                ggml_cuda_env_flag("LAB_FA_PREFIX")) {
+                const auto * src = static_cast<const int32_t *>(first->data);
+                CUDA_CHECK(cudaMemcpyAsync(KV_max.ptr + ne_KV_max, src + mask->ne[0], sizeof(int),
+                            cudaMemcpyDeviceToDevice, main_stream));
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(KV_max.ptr + ne_KV_max, 0, sizeof(int), main_stream));
+            }
+        } else {
+            KV_max.alloc(ne_KV_max);
+        }
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
             (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
@@ -1340,7 +1360,7 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0, extra...
     );
     CUDA_CHECK(cudaGetLastError());
 

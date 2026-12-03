@@ -2809,8 +2809,43 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
+// The CPU implementation also identifies this custom operator for the CUDA backend.
+static void causal_mask_first_query(ggml_tensor * dst, int ith, int nth, void *) {
+    const auto * first = static_cast<const int32_t *>(dst->src[0]->data);
+    auto * mask = static_cast<ggml_fp16_t *>(dst->data);
+    for (int64_t r = ith; r < dst->ne[1]; r += nth) {
+        for (int64_t c = 0; c < dst->ne[0]; ++c) {
+            mask[r*dst->ne[0] + c] = first[c] <= r ? 0 : 0xfc00;
+        }
+    }
+}
+
+bool ggml_cuda_is_causal_mask_first_query(const ggml_tensor * dst) {
+    ggml_custom_op_params params;
+    memcpy(&params, dst->op_params, sizeof(params));
+    return params.fun == causal_mask_first_query && dst->src[0] &&
+        dst->src[0]->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F16 &&
+        dst->ne[0] + 1 == dst->src[0]->ne[0] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        ggml_is_contiguous(dst) && ggml_is_contiguous(dst->src[0]);
+}
+
+static __global__ void causal_mask_rows(const int32_t * first, uint16_t * mask, const int nk) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (c < nk) {
+        mask[int64_t(r)*nk + c] = first[c] <= r ? 0 : 0xfc00;
+    }
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_CUSTOM:
+            if (!ggml_cuda_is_causal_mask_first_query(dst)) {
+                return false;
+            }
+            causal_mask_rows<<<dim3((dst->ne[0] + 255)/256, dst->ne[1]), 256, 0, ctx.stream()>>>(
+                    static_cast<const int32_t *>(dst->src[0]->data), static_cast<uint16_t *>(dst->data), dst->ne[0]);
+            break;
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
             break;
@@ -6388,6 +6423,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     }
 
     switch (op->op) {
+        case GGML_OP_CUSTOM:
+            return ggml_cuda_is_causal_mask_first_query(op) && op->ne[1] <= 65535;
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:
@@ -7046,6 +7083,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_cuda_causal_mask_first_query") == 0) {
+        return (void *)causal_mask_first_query;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

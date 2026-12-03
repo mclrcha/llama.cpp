@@ -3784,6 +3784,9 @@ static void llama_sampler_adaptive_p_apply(struct llama_sampler * smpl, llama_to
         cur_p->data[i].logit = PEAK_LOGIT_VALUE - SHARPNESS * dist * dist / (1.0f + dist);
     }
 
+    // Proximity to the adapted target can reverse the previous logit order.
+    cur_p->sorted = false;
+
     // softmax and sample from the transformed distribution
     llama_sampler_softmax_impl(cur_p, false);
     const int idx   = llama_sample_dist(cur_p, ctx->rng);

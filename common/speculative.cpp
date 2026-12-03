@@ -1,5 +1,6 @@
 #include "speculative.h"
 #include "speculative-dflash2-probs.h"
+#include "dflash2-filter.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1499,6 +1500,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    std::vector<dflash2_filter_policy> filter;
+    bool adaptive = false;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1510,6 +1513,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        const char * mode = std::getenv("LLAMA_DFLASH2_ADAPTIVE");
+        adaptive = mode && std::strcmp(mode, "1") == 0;
+        filter.resize(n_seq);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1524,9 +1530,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            filter[seq_id] = {};
+            filter[seq_id].preferred = prompt.size() >= 16384 && prompt.size() <= 65536;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t accepted, bool other) override {
+        auto & policy = filter[seq_id];
+        if (!other && policy.pending) {
+            policy.finish(1 + accepted, policy.started ? ggml_time_us() : 0);
+        } else {
+            policy.pending = false;
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1543,6 +1560,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            auto & policy = filter[seq_id];
+            policy.pending = false;
+            if (adaptive && params.probabilistic && dp.result_q && (dp.n_max < 0 || dp.n_max >= params.n_max)) {
+                const bool timed = n_seq == 1 && dp.seed == LLAMA_DEFAULT_SEED;
+                policy.start(timed ? ggml_time_us() : 0);
             }
 
             common_sampler_reset(smpls[seq_id].get());
@@ -1593,11 +1617,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const float f = selection ? std::strtof(selection, nullptr) : 1.0f;
                 return std::isfinite(f) && f >= 0.1f && f <= 3.f ? f : 1.0f;
             }();
-            static const float proposal_min_p = [] {
+            static const float fixed_min_p = [] {
                 const char * text = std::getenv("LAB_Q_MINP");
                 const float value = text ? std::strtof(text, nullptr) : 0.0f;
                 return value >= 0.0f && value <= 1.0f ? value : 0.0f;
             }();
+
+            const float proposal_min_p = adaptive ? (filter[seq_id].filtered() ? 0.05f : 0.0f) : fixed_min_p;
 
             if (sample && dflash2_seed[seq_id] != dp.seed) {
                 dflash2_seed[seq_id] = dp.seed;

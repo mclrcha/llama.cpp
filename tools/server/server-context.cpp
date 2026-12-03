@@ -68,28 +68,28 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
-// a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
+// The recurrent state needs the prefix replayed after a partial verification.
+// For rejection sampling the original sampler already holds every confirmed
+// token and the advanced rejection RNG. Other modes reconstruct their sampler.
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
+        const llama_tokens & draft,
+        bool sampler_advanced) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
-    std::vector<llama_token> result;
-    result.reserve(idxs.size());
-
-    for (size_t i = 0; i < draft.size(); ++i) {
-        // the token is discarded - the call is what advances the sampler over this position
-        common_sampler_sample(smpl, ctx, idxs[i]);
-        common_sampler_accept(smpl, draft[i], true);
-        result.push_back(draft[i]);
+    if (!sampler_advanced) {
+        for (size_t i = 0; i < draft.size(); ++i) {
+            common_sampler_sample(smpl, ctx, idxs[i]);
+            common_sampler_accept(smpl, draft[i], true);
+        }
     }
 
-    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
-    common_sampler_accept(smpl, id, true);
-    result.push_back(id);
-
+    llama_tokens result = draft;
+    const llama_token bonus = common_sampler_sample(smpl, ctx, idxs.back());
+    common_sampler_accept(smpl, bonus, true);
+    result.push_back(bonus);
     return result;
 }
 
@@ -264,6 +264,24 @@ struct server_batch {
     }
 };
 
+// Block rejection can emit a different token than the one the target sampler
+// selected in apply(). Mirostat and adaptive-p store state based on that
+// internal selection. XTC also advances a separate RNG while filtering.
+static bool server_allows_speculative_sampling(const common_params_sampling & sampling) {
+    if (sampling.mirostat != 0) {
+        return false;
+    }
+    for (const auto type : sampling.samplers) {
+        if (type == COMMON_SAMPLER_TYPE_ADAPTIVE_P && sampling.adaptive_target >= 0.0f) {
+            return false;
+        }
+        if (type == COMMON_SAMPLER_TYPE_XTC && sampling.xtc_probability > 0.0f && sampling.xtc_threshold <= 0.5f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct server_slot {
     int id;
 
@@ -308,6 +326,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool spec_replay_sampler_advanced = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -405,6 +424,7 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
+    bool backend_sampling_active = false;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -438,6 +458,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_replay_sampler_advanced = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -594,7 +615,11 @@ struct server_slot {
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        // Block verification does not retain the post-sampling candidate list for each token.
+        // Sample these requests one token at a time so populate_token_probs reads the right distribution.
+        const auto & sampling = task->params.sampling;
+        if (!can_speculate() || backend_sampling_active || (sampling.n_probs > 0 && task->params.post_sampling_probs) ||
+                !server_allows_speculative_sampling(sampling)) {
             return 0;
         }
 
@@ -2000,6 +2025,7 @@ private:
         }
 
         // initialize samplers
+        slot.backend_sampling_active = false;
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
@@ -2021,7 +2047,7 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                slot.backend_sampling_active = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
@@ -4822,7 +4848,10 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                // The probabilities returned for this step must describe the distribution that
+                // selected its token. Apply an active grammar before truncation and sampling.
+                const bool report_distribution = slot.task->params.sampling.n_probs > 0 && slot.task->params.post_sampling_probs;
+                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx, report_distribution);
             }
 
             slot.i_batch = -1;
@@ -4885,14 +4914,17 @@ private:
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
-                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
-
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+
+                // Keep the rejection RNG at the same point as the verified prefix.
+                // Match-only drafts and synthetic verification retain their replay behavior.
+                const bool keep_sampler = !slot.spec_is_replay && use_rejection && synth_probs.empty();
+                common_sampler_ptr smpl_save(use_ckpt_tgt && !keep_sampler ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
@@ -4901,7 +4933,8 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                                                   slot.spec_replay_sampler_advanced);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
@@ -4921,6 +4954,7 @@ private:
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
+                        slot.spec_replay_sampler_advanced = keep_sampler;
                         slot.spec_draft = std::move(accepted);
 
                         const auto & ckpt = slot.spec_ckpt;
@@ -4936,7 +4970,9 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (smpl_save) {
+                            common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        }
 
                         return;
                     }
@@ -4958,6 +4994,7 @@ private:
                 n_accepted--;
             }
             slot.spec_is_replay = false;
+            slot.spec_replay_sampler_advanced = false;
 
             slot.stats.update_gen_last();
 

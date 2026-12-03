@@ -974,6 +974,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+        // A CTA has two threads per row here. Request both sectors of the next native weight block.
+        if constexpr (type == GGML_TYPE_Q5_K && J == 128 && !fallback && nwarps*warp_size == 2*I) {
+            const int next = kb0 + blocks_per_iter;
+            if (next < kb0_stop) {
+                const int tid = threadIdx.y*warp_size + threadIdx.x;
+                const block_q5_K * row = ggml_cuda_mmq_x_row<block_q5_K, has_fusion>(x, x_gate, offset_x + next, tid % I, stride_row_x);
+                ggml_cuda_prefetch_l2(reinterpret_cast<const char *>(row) + (tid / I)*128);
+            }
+        }
+#endif // __CUDA_ARCH__ == 1200
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;

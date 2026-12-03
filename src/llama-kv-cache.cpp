@@ -1919,6 +1919,40 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
     }
 
+    if (attn_mask.first_query) {
+        auto * first = attn_mask.first_query;
+        if (!first->buffer) {
+            return;
+        }
+        GGML_ASSERT(causal_attn && !attn_mask.rows && !attn_mask.block_uniform);
+        GGML_ASSERT(ggml_backend_buffer_is_host(first->buffer));
+        const llama_seq_id seq_id = ubatch->seq_id[0][0];
+        const auto & cells = v_cells[seq_to_stream[seq_id]];
+        const uint32_t nq = ubatch->n_tokens;
+        const auto * pos = ubatch->pos;
+        const bool spatial = ubatch->is_pos_2d();
+        int32_t * out = static_cast<int32_t *>(first->data);
+        const int nk = first->ne[0] - 1;
+        for (int j = 0; j < nk; ++j) {
+            if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                out[j] = nq;
+                continue;
+            }
+            const llama_pos p = cells.pos_get(j);
+            if (p < pos[0]) {
+                out[j] = 0;
+                continue;
+            }
+            uint32_t row = static_cast<uint32_t>(std::lower_bound(pos, pos + nq, p) - pos);
+            if (spatial && row < nq && pos[row] == p && cells.ext_get(j).is_2d_gt(pos[2*nq + row], pos[nq + row])) {
+                ++row;
+            }
+            out[j] = row;
+        }
+        out[nk] = std::find_if(out, out + nk, [](int32_t r) { return r != 0; }) - out;
+        return;
+    }
+
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
         ggml_tensor * dst = attn_mask.raw;

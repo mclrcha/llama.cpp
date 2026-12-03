@@ -69,11 +69,26 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static bool compact_mask_queries(const llama_ubatch & ubatch) {
+    if (ubatch.n_seqs_unq != 1 || !ubatch.pos || ubatch.n_tokens == 0) {
+        return false;
+    }
+    for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+        if (ubatch.pos[i] <= ubatch.pos[i-1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
+    if (attn_mask.first_query && !compact_mask_queries(ubatch)) {
+        return false;
+    }
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
@@ -3153,7 +3168,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * first_query) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3195,6 +3211,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
+        // A CUDA scheduler copy of the compact input can be recycled after the
+        // mask is materialized. Keep it alive until each attention that reads it.
+        cur->src[8] = first_query;
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
@@ -3503,7 +3522,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, inp->self_attn_mask.first_query);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     cb(cur, "kqv_out", il);
 
@@ -4379,6 +4398,28 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+
+    static const int min_queries = []() {
+        const char * mode = std::getenv("LAB_COMPACT_MASK");
+        return mode && std::strcmp(mode, "1") == 0 ? 128 :
+               mode && std::strcmp(mode, "all") == 0 ? 2 : INT32_MAX;
+    }();
+    if (n_tokens >= min_queries && n_tokens <= 65535 && cparams.causal_attn && cparams.flash_attn && !hparams.use_alibi &&
+        hparams.swa_type == LLAMA_SWA_TYPE_NONE && !inp_attn->self_attn_mask.rows && compact_mask_queries(ubatch)) {
+        auto backend = ggml_backend_sched_get_backend(sched, 0);
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        auto fun = reinterpret_cast<ggml_custom_op_t>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_causal_mask_first_query"));
+        if (fun) {
+            auto & mask = inp_attn->self_attn_mask;
+            mask.first_query = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, mask.raw->ne[0] + 1);
+            ggml_set_input(mask.first_query);
+            ggml_set_name(mask.first_query, "attn_first_query");
+            mask.raw = ggml_custom_4d(ctx0, GGML_TYPE_F16, mask.first_query->ne[0] - 1, n_tokens, 1, 1,
+                    &mask.first_query, 1, fun, 1, nullptr);
+            ggml_set_name(mask.raw, "attn_causal_mask");
+            ggml_backend_sched_set_tensor_backend(sched, mask.raw, backend);
+        }
+    }
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

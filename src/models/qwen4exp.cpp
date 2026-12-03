@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1489,13 +1491,46 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    // On the Radeon 8060S, explicit FP32 products and ordered sums preserve the validated PLE logits.
+    static const bool use_f32_taps = [] {
+        const char * value = std::getenv("LLAMA_STRIX_PLE_F32");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    ggml_tensor * conv_out = nullptr;
+    if (use_f32_taps && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16)) {
+        for (int64_t k = 0; k < kern; ++k) {
+            // tap k reads (kern-1-k)*dilation positions back
+            const int64_t start = hist - (kern - 1 - k) * dil;
+
+            ggml_tensor * shifted = ggml_cont(ctx0,
+                    ggml_transpose(ctx0,
+                            ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                                    padded->nb[1], padded->nb[2],
+                                    ggml_row_size(padded->type, start))));
+
+            // tap k of the [kern, 1, hc_dim] kernel is one weight per channel
+            ggml_tensor * wk = ggml_cont(ctx0,
+                    ggml_view_2d(ctx0, w, 1, hc_dim,
+                            w->nb[2],
+                            k * w->nb[0]));
+            // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+            if (wk->type != GGML_TYPE_F32) {
+                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            }
+
+            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+        }
+    } else {
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);

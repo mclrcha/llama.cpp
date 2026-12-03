@@ -586,7 +586,7 @@ bool ggml_cuda_flash_attn_ext_rdna4_supported(int device, const ggml_tensor * ds
     if (Q->ne[0] != fattn_r4::D || K->ne[0] != fattn_r4::D || V->ne[0] != fattn_r4::D) {
         return false;
     }
-    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || sinks) {
+    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || sinks) {
         return false;
     }
     if ((K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) || (V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0)) {
@@ -1200,7 +1200,7 @@ bool ggml_cuda_flash_attn_ext_rdna4_dec_supported(int device, const ggml_tensor 
     if (Q->ne[0] != fattn_r4d::D || K->ne[0] != fattn_r4d::D || V->ne[0] != fattn_r4d::D) {
         return false;
     }
-    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || sinks || !mask) {
+    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || sinks || !mask) {
         return false;
     }
     if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0) {
@@ -1323,9 +1323,7 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
     CUDA_CHECK(cudaGetLastError());
 
     if (pb > 1) {
-        // The prefill kernel returns zero for a query whose mask hides all keys.
-        auto combine = ne01 >= 9 ? flash_attn_combine_results<fattn_r4d::D, true> : flash_attn_combine_results<fattn_r4d::D>;
-        combine<<<dim3(ne01, ne02, ne03), fattn_r4d::D, pb*sizeof(float2), stream>>>(
+        flash_attn_combine_results<fattn_r4d::D><<<dim3(ne01, ne02, ne03), fattn_r4d::D, pb*sizeof(float2), stream>>>(
             dst_tmp.ptr, dst_meta.ptr, (float *) dst->data, pb);
         CUDA_CHECK(cudaGetLastError());
     }

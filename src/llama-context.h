@@ -456,6 +456,15 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // Token proposals and feature injection are independent graphs in a DFlash2 draft.
+    // Each retained graph must own both its ggml result and its scheduler allocation.
+    ggml_backend_sched_ptr dflash_other_sched;
+    std::array<llm_graph_result_ptr, 2> dflash_other_results;
+    llm_graph_result * dflash_other_active = nullptr;
+    bool dflash_token_sched = false;
+    void select_dflash_sched(bool token);
+    void discard_dflash_sched();
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

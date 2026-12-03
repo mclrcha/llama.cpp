@@ -87,6 +87,17 @@ static void test_server_tokens_common_prefix(testing & t) {
     t.assert_equal("a is prefix",  (size_t) 4, a.get_common_prefix(server_tokens(llama_tokens{1, 2, 3, 4, 5, 6}, false)));
 }
 
+static void test_server_tokens_find_last_sequence(testing & t) {
+    const llama_token marker[] = { 40, 41 };
+    const server_tokens overlap({ 40, 41, 41 }, false);
+    const server_tokens repeated({ 40, 41, 6, 40, 41, 41 }, false);
+    const server_tokens partial({ 5, 40 }, false);
+    t.assert_equal("overlapping suffix", 0, overlap.find_last_sequence(marker, 2));
+    t.assert_equal("last match", 3, repeated.find_last_sequence(marker, 2));
+    t.assert_equal("partial match", -1, partial.find_last_sequence(marker, 2));
+    t.assert_equal("empty marker", -1, overlap.find_last_sequence(nullptr, 0));
+}
+
 static void test_server_tokens_serialize(testing & t) {
     // same packing as slot save/restore in server-context.cpp
     auto pack = [](const std::vector<char> & data) {
@@ -238,6 +249,7 @@ static void test_server_tokens(testing & t) {
     t.test("pos",           test_server_tokens_pos);
     t.test("keep_first",    test_server_tokens_keep_first);
     t.test("common_prefix", test_server_tokens_common_prefix);
+    t.test("last_sequence", test_server_tokens_find_last_sequence);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("prefix_hashes", test_server_tokens_prefix_hashes);
@@ -450,7 +462,7 @@ static void test_lora_helpers(testing & t) {
 
     t.test("lora_get_enabled_ids", [&](testing & t) {
         auto ids = lora_get_enabled_ids({make(p0, 0.0f), make(p1, 0.5f), make(p0, -1.0f), make(p1, 2.0f)});
-        t.assert_true("ids", ids == std::vector<size_t>({1, 3}));
+        t.assert_true("nonzero scales", ids == std::vector<size_t>({1, 2, 3}));
     });
 }
 

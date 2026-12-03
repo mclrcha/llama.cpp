@@ -1,3 +1,4 @@
+#include "llama-sampling-row.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -795,11 +796,49 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+void llama_context::select_dflash_sched(bool token) {
+    if (token == dflash_token_sched) {
+        return;
+    }
+    if (!dflash_other_sched) {
+        const auto & params = sched_params_cur;
+        dflash_other_sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        if (!dflash_other_sched) {
+            return;
+        }
+        ggml_backend_sched_set_copy_callback(dflash_other_sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(dflash_other_sched.get(), sched_graph_realloc, this);
+        for (auto & res : dflash_other_results) {
+            res = std::make_unique<llm_graph_result>(params.max_nodes);
+        }
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    sched.swap(dflash_other_sched);
+    gf_res_prev.swap(dflash_other_results);
+    std::swap(gf_res_prev_active, dflash_other_active);
+    dflash_token_sched = token;
+}
+
+void llama_context::discard_dflash_sched() {
+    if (!dflash_other_sched) {
+        return;
+    }
+    select_dflash_sched(false);
+    ggml_backend_sched_synchronize(dflash_other_sched.get());
+    dflash_other_active = nullptr;
+    for (auto & res : dflash_other_results) {
+        res.reset();
+    }
+    dflash_other_sched.reset();
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
     }
 
+    discard_dflash_sched();
     sched_need_reserve = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
@@ -1065,6 +1104,7 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
+        discard_dflash_sched();
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
@@ -1825,6 +1865,14 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    static const bool separate = [] {
+        const char * value = std::getenv("LLAMA_STRIX_DFLASH_SCHED");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (separate && !cparams.pipeline_parallel && cparams.ctx_other &&
+            llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+        select_dflash_sched(ubatch.token && !ubatch.embd && !ubatch.embd_row && ubatch.n_tokens <= 8);
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -3003,6 +3051,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    discard_dflash_sched();
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -4778,6 +4827,23 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
     return ctx->set_sampler(seq_id, smpl);
+}
+
+llama_sampling_row llama_get_sampling_row(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+    llama_sampling_row row = {};
+    row.probs = ctx->get_sampled_probs_ith(i);
+    row.logits = ctx->get_sampled_logits_ith(i);
+    row.selected = ctx->get_sampled_token_ith(i);
+    row.backend_candidates = row.probs != nullptr || row.logits != nullptr;
+    if (row.backend_candidates) {
+        row.ids = ctx->get_sampled_candidates_ith(i);
+        row.count = row.probs ? ctx->get_sampled_probs_count(i) : ctx->get_sampled_logits_count(i);
+    } else {
+        row.logits = ctx->get_logits_ith(i);
+        row.count = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    }
+    return row;
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

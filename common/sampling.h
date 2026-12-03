@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,10 @@
 //
 
 struct common_sampler;
+
+struct common_sampler_empty_grammar : std::runtime_error {
+    common_sampler_empty_grammar() : std::runtime_error("The grammar allows no token at this position") {}
+};
 
 // llama_sampler API overloads
 
@@ -85,7 +90,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 //
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
 
-// as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
+// Samplers whose feedback depends on the token selected during apply require sample-and-match.
+bool common_sampler_supports_rejection(const struct common_sampler * gsmpl);
+
+// Uses rejection sampling when supported, otherwise sample-and-match.
+// draft_q holds the draft's candidates per token.
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]

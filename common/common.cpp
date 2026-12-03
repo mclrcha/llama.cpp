@@ -2236,6 +2236,26 @@ bool common_batch::add_seq(int32_t idx, llama_seq_id seq_id) {
     return true;
 }
 
+void common_batch::get_seq_rows(std::vector<std::vector<int32_t>> & rows_by_seq) const {
+    for (auto & rows : rows_by_seq) {
+        rows.clear();
+    }
+    for (int32_t i = 0; i < size(); ++i) {
+        auto add = [&](llama_seq_id seq_id) {
+            if (seq_id >= 0 && (size_t) seq_id < rows_by_seq.size()) {
+                auto & rows = rows_by_seq[seq_id];
+                if (rows.empty() || rows.back() != i) {
+                    rows.push_back(i);
+                }
+            }
+        };
+        add(tokens[i].seq_id);
+        for (const llama_seq_id seq_id : tokens[i].seq_ids_extra) {
+            add(seq_id);
+        }
+    }
+}
+
 bool common_batch::set_output(int32_t idx, bool value) {
     if (idx < 0 || idx >= size()) {
         return false;

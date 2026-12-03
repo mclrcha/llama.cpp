@@ -1,7 +1,9 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
+#define GGML_STRIX_MMVQ_SOURCE
 #include "vecdotq.cuh"
+#undef GGML_STRIX_MMVQ_SOURCE
 
 #include <cstdint>
 #include <type_traits>
@@ -1159,7 +1161,7 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
 
-template <ggml_type type>
+template <ggml_type type, int rows_per_block = 2>
 static void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
@@ -1168,7 +1170,6 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1284,11 +1285,29 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
-        mul_mat_vec_q_moe_launch<type>(
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+        auto launch = [&](auto rows) {
+            mul_mat_vec_q_moe_launch<type, decltype(rows)::value>(
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+        };
+#ifdef GGML_USE_HIP
+        if constexpr (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0) {
+            if (cc == GGML_CUDA_CC_GFX1151 && ncols_x == 640 && nrows_x == 2560 && nchannels_dst == 10 &&
+                    ncols_dst <= 4 && !fusion.gate && !fusion.shared_up) {
+                if (type == GGML_TYPE_Q5_1 && ncols_dst >= 3) {
+                    launch(std::integral_constant<int, 8>{});
+                    return;
+                }
+                if (ncols_dst <= 3) {
+                    launch(std::integral_constant<int, 4>{});
+                    return;
+                }
+            }
+        }
+#endif
+        launch(std::integral_constant<int, 2>{});
         return;
     }
 
@@ -1536,6 +1555,60 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+#ifdef GGML_USE_HIP
+template <int n_tokens, int rows_per_wave, int waves>
+static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_strix_rows(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
+                          float * __restrict__ dst, int ncols, int nrows, int stride_y, int block) {
+    const int row = block * (waves * rows_per_wave) + threadIdx.y * rows_per_wave;
+    if (row >= nrows) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int blocks_per_row = ncols / QK8_0;
+    constexpr int vdr = n_tokens == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int lanes_per_block = QI8_0 / vdr;
+    float sum[n_tokens][rows_per_wave] = {{0.0f}};
+#pragma unroll 4
+    for (int b = lane / lanes_per_block; b < blocks_per_row; b += 32 / lanes_per_block) {
+#pragma unroll
+        for (int r = 0; r < rows_per_wave; ++r) {
+            if (row + r < nrows) {
+#pragma unroll
+                for (int t = 0; t < n_tokens; ++t) {
+                    const block_q8_0 & xb = x[(row + r) * blocks_per_row + b];
+                    const block_q8_1 & yb = y[t * stride_y + b];
+                    const int iqs = vdr * (lane % lanes_per_block);
+                    int vx[vdr], vy[vdr];
+#pragma unroll
+                    for (int i = 0; i < vdr; ++i) {
+                        vx[i] = get_int_b2(xb.qs, iqs + i);
+                        vy[i] = get_int_b4(yb.qs, iqs + i);
+                    }
+                    sum[t][r] += vec_dot_q8_0_q8_1_impl<float, vdr>(vx, vy, xb.d, __low2half(yb.ds));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < rows_per_wave; ++r) {
+#pragma unroll
+        for (int t = 0; t < n_tokens; ++t) {
+            sum[t][r] = warp_reduce_sum<32>(sum[t][r]);
+            if (lane == 0 && row + r < nrows) {
+                dst[t * nrows + row + r] = sum[t][r];
+            }
+        }
+    }
+}
+
+template <int n_tokens, int rows_per_wave, int waves>
+static __global__ void __launch_bounds__(waves * 32)
+mul_mat_vec_q8_0_q8_1_strix(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
+                          float * __restrict__ dst, int ncols, int nrows, int stride_y) {
+    mul_mat_vec_q8_0_q8_1_strix_rows<n_tokens, rows_per_wave, waves>(x, y, dst, ncols, nrows, stride_y, blockIdx.x);
+}
+
+#endif
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1639,6 +1712,36 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
+
+#ifdef GGML_USE_HIP
+    // Reuse each Q8 weight block across the tokens verified in an MTP step.
+    if (!ids && !fusion && src0->type == GGML_TYPE_Q8_0 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            (ne11 == 1 || ne11 == 4) && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151 &&
+            ((ne00 == 2560 && (ne01 == 248320 || ne01 == 10240)) ||
+             (ne11 == 4 && ne00 == 6144 && ne01 == 2560) || (ne00 == 10240 && ne01 == 320))) {
+        auto launch = [&](auto tokens, auto rows, auto waves) {
+            constexpr int N = decltype(tokens)::value;
+            constexpr int R = decltype(rows)::value;
+            constexpr int W = decltype(waves)::value;
+            const dim3 grid((ne01 + W*R - 1) / (W*R));
+            mul_mat_vec_q8_0_q8_1_strix<N, R, W><<<grid, dim3(32, W), 0, stream>>>(
+                static_cast<const block_q8_0 *>(src0->data), reinterpret_cast<const block_q8_1 *>(src1_q8_1.get()),
+                static_cast<float *>(dst->data), ne00, ne01, ne10_padded / QK8_1);
+        };
+        constexpr std::integral_constant<int, 1> one;
+        constexpr std::integral_constant<int, 2> two;
+        constexpr std::integral_constant<int, 4> four;
+        if (ne11 == 1) {
+            launch(one, one, four);
+        } else if (ne01 == 10240 || ne01 == 2560) {
+            launch(four, two, one);
+        } else {
+            launch(four, one, four);
+        }
+        return;
+    }
+#endif
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;

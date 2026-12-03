@@ -267,6 +267,72 @@ def test_draft_token_probs():
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
 
 
+def test_draft_post_sampling_probs():
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.9,
+        "top_k": 4,
+        "top_p": 1.0,
+        "min_p": 0.0,
+        "n_predict": 16,
+        "ignore_eos": True,
+        "n_probs": 4,
+        "post_sampling_probs": True,
+        "seed": 705,
+    })
+    assert res.status_code == 200
+    rows = res.body["completion_probabilities"]
+    assert len(rows) == 16
+    for row in rows:
+        probs = {entry["id"]: entry["prob"] for entry in row["top_probs"]}
+        assert sum(probs.values()) == pytest.approx(1.0)
+        assert row["prob"] == pytest.approx(probs[row["id"]])
+
+
+def test_draft_context_boundary_and_stop_cache(tmp_path):
+    server.model_draft = None
+    server.spec_type = "ngram-simple"
+    server.n_ctx = 256
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    def post(path, data):
+        res = server.make_request("POST", path, data=data)
+        assert res.status_code == 200
+        return res.body
+
+    a, b = [post("/tokenize", {"content": word, "add_special": False})["tokens"][-1] for word in (" a", " b")]
+    assert a != b
+
+    def generate(prompt, **options):
+        return post("/completion", {
+            "prompt": prompt, "temperature": 0, "logit_bias": [[a, 100]],
+            "ignore_eos": True, "n_predict": 32, "return_tokens": True,
+            "cache_prompt": False, **options,
+        })
+
+    # The trailing eleven b's plus the sampled a match an earlier run followed by more a's.
+    def prompt(n):
+        return [b] * (n - 62) + [a] * 51 + [b] * 11
+
+    near_limit = generate(prompt(249))
+    assert near_limit["tokens"] == [a] * 7
+    assert near_limit["truncated"] and near_limit["timings"]["draft_n_accepted"] > 0
+
+    prefix = prompt(80)
+    piece = generate(prefix, n_predict=1)["content"]
+    assert piece
+    stopped = generate(prefix, stop=[piece * 2])
+    assert stopped["stop_type"] == "word" and stopped["tokens"] == [a, a]
+    assert stopped["timings"]["draft_n"] > 1 and stopped["timings"]["draft_n_accepted"] == 1
+    # The last emitted token has not been decoded into the slot.
+    saved = post("/slots/0?action=save", {"filename": "stopped.bin"})
+    assert saved["n_saved"] == stopped["tokens_cached"] == len(prefix) + 1
+    resumed = generate(prefix + [a] * 8, n_predict=1, cache_prompt=True)
+    assert resumed["timings"]["cache_n"] == len(prefix) + 1
+
+
 def test_mtp_draft_matches_target():
     # greedy tokens are identical with and without the MTP head of small-test, and the draft is actually used
     global server

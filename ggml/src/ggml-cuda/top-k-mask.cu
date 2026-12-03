@@ -105,7 +105,10 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
-    const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
+    const bool strix_prefill = ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151 &&
+        dst->type == GGML_TYPE_F16 && blocks && blocks->ne[0] == 4 && top_k->ne[0] == 512 &&
+        dst->ne[1] == 128 && n_kv >= 4096 && n_kv <= 8192;
+    const dim3 block_dims(strix_prefill ? 256 : CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
     const dim3 grid_dims(ggml_nrows(dst), 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 

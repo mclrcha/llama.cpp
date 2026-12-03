@@ -585,7 +585,7 @@ These words will not be included in the completion, so make sure to add them to 
 
 `mirostat_eta`: Set the Mirostat learning rate, parameter eta.  Default: `0.1`
 
-`grammar`: Set grammar for grammar-based sampling.  Default: no grammar
+`grammar`: Set the grammar for sampling. An active grammar filters the candidates before top-k and other sampling filters, including when requesting probabilities. Default: no grammar
 
 `json_schema`: Set a JSON schema for grammar-based sampling (e.g. `{"items": {"type": "string"}, "minItems": 10, "maxItems": 100}` of a list of strings, or `{}` for any JSON). See [tests](../../tests/test-json-schema-to-grammar.cpp) for supported features.  Default: no JSON schema.
 
@@ -615,11 +615,11 @@ These words will not be included in the completion, so make sure to add them to 
 
 `sse_ping_interval`: Interval in seconds between SSE comment pings emitted while the stream stays silent, keeping the connection observable during long prompt processing. Overrides the server `--sse-ping-interval` setting for this request, `-1` disables pings. Default: server setting
 
-`post_sampling_probs`: Returns the probabilities of top `n_probs` tokens after applying sampling chain.
+`post_sampling_probs`: Returns the probabilities of the top `n_probs` tokens after applying the sampling chain. When a request asks for these probabilities, the server samples one token at a time so it can report the distribution for each generated token.
 
 `response_fields`: A list of response fields, for example: `"response_fields": ["content", "generation_settings/n_predict"]`. If the specified field is missing, it will simply be omitted from the response without triggering an error. Note that fields with a slash will be unnested; for example, `generation_settings/n_predict` will move the field `n_predict` from the `generation_settings` object to the root of the response and give it a new name.
 
-`lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
+`lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. A nonzero scale, including a negative scale, enables the adapter. An activated LoRA starts applying its weights at the first token of its last invocation sequence. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
 
 **Response format**
 

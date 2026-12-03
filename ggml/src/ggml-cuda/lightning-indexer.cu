@@ -678,6 +678,18 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
         GGML_ABORT("fatal error");
     } else if (n_embd == 128 && n_head == 4) {
+        if (cc == GGML_CUDA_CC_GFX1151 && k->type == GGML_TYPE_F32 && n_batch <= 4 && n_kv <= 1088) {
+            // Give more workgroups to the 40 CUs when only a few query tokens are ready.
+            constexpr int warps = 4;
+            constexpr int keys = 16;
+            const dim3 block(32, warps);
+            const dim3 grid((n_kv + keys - 1) / keys, n_batch, n_stream);
+            lightning_indexer_kernel_vec<warps, keys, 128, 4, GGML_TYPE_F32><<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                    nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3,
+                    nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            return;
+        }
         // a batch smaller than a token tile, use vector kernel
         constexpr int K_VECS_PER_WARP = 8;
         constexpr int WARPS_PER_BLOCK = 8;

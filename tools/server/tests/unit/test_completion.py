@@ -265,6 +265,28 @@ def test_cache_vs_nocache_prompt():
     assert res_cache.body["content"] == res_no_cache.body["content"]
 
 
+def test_prefill_only():
+    server.start()
+    req = {"prompt": "Once upon a time there was a little dog.", "cache_prompt": True,
+           "n_predict": 0, "id_slot": 0, "return_tokens": True, "temperature": 0.0}
+    cold = server.make_request("POST", "/completion", data=req)
+    assert cold.status_code == 200
+    warm = list(server.make_stream_request("POST", "/completion", data={**req, "stream": True}))
+    assert len(warm) == 1
+    for result in (cold.body, warm[0]):
+        assert result["stop"] and result["stop_type"] == "limit"
+        assert result["content"] == "" and result["tokens"] == []
+        assert result["tokens_predicted"] == result["timings"]["predicted_n"] == 0
+        assert result["timings"]["predicted_ms"] == 0 and result["timings"].get("draft_n", 0) == 0
+        assert result["tokens_cached"] == result["tokens_evaluated"]
+    assert cold.body["timings"]["prompt_n"] > 1
+    assert warm[0]["timings"]["cache_n"] > 0
+    resumed = server.make_request("POST", "/completion", data={**req, "n_predict": 1})
+    assert resumed.status_code == 200
+    assert len(resumed.body["tokens"]) == resumed.body["tokens_predicted"] == 1
+    assert resumed.body["timings"]["cache_n"] > 0
+
+
 def test_nocache_long_input_prompt():
     global server
     server.start()
@@ -592,6 +614,65 @@ def test_n_probs_post_sampling():
             # Getting less than the requested number of probabilities should only happen
             # if the ones we did get already sum to 1.0.
             assert sum(p["prob"] for p in tok["top_probs"]) == pytest.approx(1.0)
+
+@pytest.mark.parametrize("post_probs", [False, True])
+def test_grammar_without_a_valid_continuation(post_probs):
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Hello", "grammar": "root ::= <[1000000]>",
+        "n_predict": 1, "n_probs": 2, "post_sampling_probs": post_probs,
+    })
+    assert res.status_code == 400
+    assert "grammar" in res.body["error"]["message"].lower()
+    res = server.make_request("POST", "/completion", data={"prompt": "Hello", "n_predict": 1})
+    assert res.status_code == 200 and res.body["tokens_predicted"] == 1
+
+
+def test_n_probs_post_grammar():
+    server.start()
+    allowed, forbidden = 100, 101
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time",
+        "grammar": f"root ::= <[{allowed}]>{{16}}",
+        "logit_bias": [[allowed, 1e9], [forbidden, 1e9]],
+        "n_predict": 16, "temperature": 1, "top_k": 2, "top_p": 1, "min_p": 0,
+        "n_probs": 2, "post_sampling_probs": True, "seed": 0,
+    })
+    assert res.status_code == 200
+    rows = res.body["completion_probabilities"]
+    assert len(rows) == 16
+    for row in rows:
+        assert row["id"] == allowed and row["prob"] == pytest.approx(1.0)
+        assert [entry["id"] for entry in row["top_probs"]] == [allowed]
+
+
+def test_probability_reporting_preserves_grammar_sampling():
+    server.start()
+    request = {
+        "prompt": "Once upon a time", "seed": 42, "n_predict": 32, "return_tokens": True,
+        "samplers": ["top_k", "temperature"], "top_k": 2, "temperature": 1,
+        "logit_bias": [[100, 1e9], [101, 1e9], [102, 1e9]],
+        "cache_prompt": False,
+    }
+    # Exclude one of the two unmasked top-k tokens. Masking only after truncation
+    # can then leave a single candidate when two legal alternatives exist.
+    probe = server.make_request("POST", "/completion", data={
+        **request, "n_predict": 1, "n_probs": 2, "post_sampling_probs": True,
+    })
+    assert probe.status_code == 200
+    excluded = probe.body["completion_probabilities"][0]["top_probs"][0]["id"]
+    allowed = sorted({100, 101, 102} - {excluded})
+    assert len(allowed) == 2
+    request["grammar"] = f"root ::= (<[{allowed[0]}]> | <[{allowed[1]}]>){{32}}"
+    ordinary = server.make_request("POST", "/completion", data=request)
+    report = server.make_request("POST", "/completion", data={
+        **request, "n_probs": 2, "post_sampling_probs": True,
+    })
+    assert ordinary.status_code == report.status_code == 200
+    assert len(ordinary.body["tokens"]) == 32
+    assert ordinary.body["tokens"] == report.body["tokens"]
+    assert set(report.body["tokens"]) == set(allowed)
+
 
 def test_n_probs_post_backend_sampling():
     """Verify that the same probabilities are returned with and without backend sampling."""

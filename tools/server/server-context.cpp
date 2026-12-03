@@ -68,41 +68,14 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
-// a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
-static std::vector<llama_token> server_accept_replay(
-        common_sampler * smpl,
-        llama_context * ctx,
-        const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
-    GGML_ASSERT(idxs.size() == draft.size() + 1);
-
-    std::vector<llama_token> result;
-    result.reserve(idxs.size());
-
-    for (size_t i = 0; i < draft.size(); ++i) {
-        // the token is discarded - the call is what advances the sampler over this position
-        common_sampler_sample(smpl, ctx, idxs[i]);
-        common_sampler_accept(smpl, draft[i], true);
-        result.push_back(draft[i]);
-    }
-
-    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
-    common_sampler_accept(smpl, id, true);
-    result.push_back(id);
-
-    return result;
-}
-
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
-// on replay the draft was already accepted before a context checkpoint restore, so repeat the same decisions
 static std::vector<llama_token> server_sample_and_accept_synth(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
         const llama_tokens & draft,
         const std::vector<double> & synth_probs,
-        std::mt19937 & rng,
-        bool is_replay) {
+        std::mt19937 & rng) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(synth_probs.size() >= draft.size());
 
@@ -112,15 +85,12 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
     std::uniform_real_distribution<double> dist(0.0, 1.0);
     for (size_t i = 0; i < draft.size(); ++i) {
-        const llama_token id = common_sampler_sample(smpl, ctx, idxs[i]);
-        const bool accept = is_replay || dist(rng) < synth_probs[i];
+        const llama_token id = common_sampler_sample(smpl, ctx, idxs[i], true);
+        const bool accept = dist(rng) < synth_probs[i];
         // do not accept a drafted EOG token - it would end the generation early
-        // on replay the last token is from the target and can be EOG, so skip this check
-        if (accept && (is_replay || !llama_vocab_is_eog(vocab, draft[i]))) {
+        if (accept && !llama_vocab_is_eog(vocab, draft[i])) {
             // synthetic draft tokens do not advance grammar or reasoning state
-            // the last replay token is from the target and must advance both
-            const bool is_replay_target = is_replay && i + 1 == draft.size();
-            common_sampler_accept(smpl, draft[i], is_replay_target);
+            common_sampler_accept(smpl, draft[i], false);
             result.push_back(draft[i]);
             continue;
         }
@@ -130,7 +100,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
         return result;
     }
 
-    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()], true);
     common_sampler_accept(smpl, id, true);
     result.push_back(id);
 
@@ -172,8 +142,7 @@ struct server_batch {
     // embedding entries, they can be mixed with tokens if the context supports it
     std::vector<float> embd; // n_embd per row
 
-    float  alora_scale       = -1.0f;
-    size_t alora_disabled_id = 0;
+    bool before_alora = false; // every row in a decode shares the same adapter weights
 
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
@@ -209,9 +178,8 @@ struct server_batch {
         tokens.clear();
         embd.clear();
         view.clear();
-        slot_batched      = nullptr;
-        alora_scale       = -1.0f;
-        alora_disabled_id = 0;
+        slot_batched = nullptr;
+        before_alora = false;
     }
 
     int32_t size() const {
@@ -398,7 +366,41 @@ struct server_slot {
         prompt.clear();
     }
 
+    // If a recurrent state cannot roll back this far, the whole slot must be evaluated again.
+    void trim_prompt_memory() {
+        const llama_pos pos = prompt.tokens.pos_next();
+        auto trim = [&](llama_context * ctx) {
+            auto * memory = llama_get_memory(ctx);
+            return llama_memory_seq_rm(memory, id, pos, -1) && llama_memory_seq_pos_max(memory, id) == pos - 1;
+        };
+        if (!trim(ctx_tgt) || (ctx_dft && !trim(ctx_dft))) {
+            prompt_clear();
+        }
+    }
+
+    void finish_alora_cache() {
+        if (alora_invocation_start < 0) {
+            return;
+        }
+        // A later request can move the last invocation. Only the prefix evaluated with the base model is reusable.
+        int32_t n_base = alora_invocation_start;
+        if (prompt.n_tokens() > n_base) {
+            while (n_base > 0 && prompt.tokens[n_base] == LLAMA_TOKEN_NULL && prompt.tokens[n_base - 1] == LLAMA_TOKEN_NULL) {
+                --n_base;
+            }
+            prompt.tokens.keep_first(n_base);
+            const llama_pos pos = prompt.tokens.pos_next();
+            prompt.checkpoints.remove_if([&](const auto & ckpt) {
+                return ckpt->n_tokens > n_base || ckpt->pos_max >= pos;
+            });
+            trim_prompt_memory();
+        }
+        prompt.lora = lora_before_invocation;
+        alora_invocation_start = -1;
+    }
+
     std::vector<common_adapter_lora_info> lora;
+    std::vector<common_adapter_lora_info> lora_before_invocation;
     int32_t alora_invocation_start = -1;
 
     // sampling
@@ -577,9 +579,8 @@ struct server_slot {
         return !!spec;
     }
 
-    // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        return task && task->params.sampling.temp > 0.0f && smpl && common_sampler_supports_rejection(smpl.get());
     }
 
     void add_token(const completion_token_output & token) {
@@ -594,7 +595,9 @@ struct server_slot {
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        // Verification retains the candidate distribution for only the last sampled row.
+        // Sample individually when the response needs post-sampling probabilities for every row.
+        if (!can_speculate() || (task->params.post_sampling_probs && task->params.sampling.n_probs > 0)) {
             return 0;
         }
 
@@ -689,6 +692,7 @@ struct server_slot {
                 prompt_clear();
             }
 
+            finish_alora_cache();
             callback_on_reset(*this);
 
             reset();
@@ -1848,14 +1852,12 @@ private:
     }
 
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    void update_prompt_cache(server_slot & slot, const server_task & task, const std::vector<common_adapter_lora_info> & lora) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
 
         slot.prompt_save(*prompt_cache);
-
-        const auto lora = get_task_lora(task);
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
@@ -1928,70 +1930,41 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // The KV prefix before invocation includes the ordinary adapters.
+    static std::vector<common_adapter_lora_info> prefix_adapters(std::vector<common_adapter_lora_info> adapters) {
+        for (auto & adapter : adapters) {
+            if (adapter.scale != 0.0f && llama_adapter_get_alora_n_invocation_tokens(adapter.ptr) > 0) {
+                adapter.scale = 0.0f;
+            }
+        }
+        return adapters;
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
-        // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
-        if (!are_lora_equal(task_loras, slot.prompt.lora)) {
-            // if lora has changed, check to see if the cache should be cleared
-            if (lora_should_clear_cache(slot.prompt.lora, task_loras)) {
-                SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.prompt.lora.size(), task_loras.size());
-                slot.prompt.clear();
-            } else {
-                SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
+        auto prefix_loras = prefix_adapters(task_loras);
+        int32_t invocation_start = -1;
+        bool found_alora = false;
+        for (const size_t id : lora_get_enabled_ids(task_loras)) {
+            const auto * adapter = task_loras[id].ptr;
+            const auto count = llama_adapter_get_alora_n_invocation_tokens(adapter);
+            if (count == 0) {
+                continue;
             }
-        }
-        slot.lora = task_loras;
-
-        // if using alora, make sure it's only a single one requested and active
-        size_t alora_invocation_start = task.tokens.size();
-        if (lora_all_alora(slot.lora)) {
-            const auto & enabled_ids = lora_get_enabled_ids(slot.lora);
-            // TODO: This will error out if a user requests two aloras, but only
-            // provides the activation string for one. We could, instead search
-            // for all requested alora activation strings and then either keep
-            // only the last one, or reject if multiple are found.
-            if (enabled_ids.size() != 1) {
+            if (found_alora) {
                 send_error(task, "Cannot run multiple aLoRAs in a single request", ERROR_TYPE_INVALID_REQUEST);
                 return false;
             }
-            const auto & lora = slot.lora[enabled_ids[0]].ptr;
-
-            // get the pointer and count for the invocation tokens
-            const uint64_t      n_invocation_tokens = llama_adapter_get_alora_n_invocation_tokens(lora);
-            const llama_token * invocation_tokens   = llama_adapter_get_alora_invocation_tokens  (lora);
-
-            // scan backwards through the prompt tokens to find the last
-            // occurrence of the invocation sequence
-            int match_idx = static_cast<int>(n_invocation_tokens) - 1;
-            for (int i = task.tokens.size() - 1; i >= 0; --i) {
-                // the token in this position matches the next token to find in
-                // the invocation sequence
-                if (task.tokens[i] == invocation_tokens[match_idx]) {
-                    // if it's a full match, we've found the start
-                    if (match_idx == 0) {
-                        alora_invocation_start = i;
-                        break;
-                    }
-                    // otherwise, check the next token in the sequence
-                    --match_idx;
-                } else {
-                    // no match in this position, so start looking over again
-                    match_idx = static_cast<int>(n_invocation_tokens) - 1;
-                }
-            }
-
-            // if the activation string is not found, disable the alora
-            if (alora_invocation_start == task.tokens.size()) {
-                SLT_DBG(slot, "alora %zu requested, but not found. deactivating\n", enabled_ids[0]);
-                slot.lora[enabled_ids[0]].scale = 0.0f;
+            found_alora = true;
+            invocation_start = task.tokens.find_last_sequence(llama_adapter_get_alora_invocation_tokens(adapter), count);
+            if (invocation_start < 0) {
+                task_loras[id].scale = 0.0f;
+                SLT_DBG(slot, "alora %zu requested, but not found. deactivating\n", id);
             } else {
-                SLT_DBG(slot, "alora %zu activated starting at %zu\n", enabled_ids[0], alora_invocation_start);
-                slot.alora_invocation_start = alora_invocation_start;
+                SLT_DBG(slot, "alora %zu activated starting at %d\n", id, invocation_start);
             }
         }
-
-        slot.prompt.lora = slot.lora;
 
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
@@ -2075,6 +2048,15 @@ private:
         } else {
             slot.smpl.reset();
         }
+
+        // The cached prefix can come from another task or slot. Compare the weights used for its tokens.
+        if (lora_should_clear_cache(slot.prompt.lora, prefix_loras)) {
+            slot.prompt.clear();
+        }
+        slot.lora = std::move(task_loras);
+        slot.alora_invocation_start = invocation_start;
+        slot.lora_before_invocation = std::move(prefix_loras);
+        slot.prompt.lora = slot.lora;
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
@@ -2385,6 +2367,7 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        slot.finish_alora_cache();
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -3010,7 +2993,8 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto prefix_loras = prefix_adapters(get_task_lora(task));
+                    const auto plan = slot_sched.select(get_slot_infos(), task, prefix_loras, prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3046,7 +3030,7 @@ private:
 
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                        update_prompt_cache(*slot, task, prefix_loras);
                     }
 
                     if (task.is_parent()) {
@@ -3387,6 +3371,18 @@ private:
         return true;
     }
 
+    void handle_slot_exception(server_slot & slot, const std::exception & e) {
+        if (dynamic_cast<const common_sampler_empty_grammar *>(&e)) {
+            send_error(slot, e.what(), ERROR_TYPE_INVALID_REQUEST);
+            // Verification may already have evaluated a draft suffix that was never returned.
+            slot.prompt_clear();
+        } else {
+            SLT_ERR(slot, "got exception: %s\n", e.what());
+            send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+        }
+        slot.release();
+    }
+
     void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto & slot : slots) {
@@ -3397,9 +3393,7 @@ private:
                 try {
                     callback(slot);
                 } catch (const std::exception & e) {
-                    SLT_ERR(slot, "got exception: %s\n", e.what());
-                    send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
-                    slot.release();
+                    handle_slot_exception(slot, e);
                 }
             }
         }
@@ -3410,9 +3404,7 @@ private:
             try {
                 callback(*slot);
             } catch (const std::exception & e) {
-                SLT_ERR(*slot, "got exception: %s\n", e.what());
-                send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
-                slot->release();
+                handle_slot_exception(*slot, e);
             }
         }
     }
@@ -3590,22 +3582,8 @@ private:
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
         if (batch.slot_batched) {
-            auto & slot_batched      = batch.slot_batched;
-            auto & alora_scale       = batch.alora_scale;
-            auto & alora_disabled_id = batch.alora_disabled_id;
-
-            // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
-            // apply lora, only need to do it once per batch
-            common_set_adapter_lora(ctx_tgt, slot_batched->lora);
-
-            // if the lora is temporarily disabled for an alora, re-enable it
-            // for next time
-            if (alora_scale > 0.0f) {
-                SRV_DBG("re-enabling alora with scale %f\n", alora_scale);
-                slot_batched->lora[alora_disabled_id].scale = alora_scale;
-            }
-
-            llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+            apply_batch_lora(*batch.slot_batched, batch.before_alora);
+            llama_set_embeddings(ctx_tgt, batch.slot_batched->need_embd());
         }
 
         int32_t off_next = 0;
@@ -3739,6 +3717,10 @@ private:
         });
     }
 
+    void apply_batch_lora(server_slot & slot, bool before_alora) {
+        common_set_adapter_lora(ctx_tgt, before_alora ? slot.lora_before_invocation : slot.lora);
+    }
+
     void pre_decode() {
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -3805,6 +3787,9 @@ private:
                 }
 
                 slot.truncated = true;
+                if (slot.alora_invocation_start >= 0) {
+                    slot.alora_invocation_start = std::min(slot.alora_invocation_start, n_keep);
+                }
             }
         });
 
@@ -3814,12 +3799,22 @@ private:
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
+        // A pending base prefix needs its own decode, even if another slot generates indefinitely.
+        for (auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task->type != SERVER_TASK_TYPE_TTS &&
+                    slot.alora_invocation_start > slot.prompt.n_tokens()) {
+                slot_batched = &slot;
+                batch.before_alora = true;
+                break;
+            }
+        }
+
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+            if (batch.before_alora || slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
 
@@ -3953,9 +3948,6 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
-        auto & alora_scale       = batch.alora_scale;
-        auto & alora_disabled_id = batch.alora_disabled_id;
-
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -3970,7 +3962,7 @@ private:
                 }
 
                 // check if we can batch this slot with the previous one
-                if (slot_batched && !slot_batched->can_batch_with(slot)) {
+                if (slot_batched && slot_batched != &slot && !slot_batched->can_batch_with(slot)) {
                     return;
                 }
 
@@ -4097,15 +4089,16 @@ private:
                                 }
 
                                 // if there is an alora invoked, don't cache after the invocation start
-                                if (slot.alora_invocation_start > 0) {
+                                if (slot.alora_invocation_start >= 0) {
                                     SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
-                                    n_past = std::min(n_past, slot.alora_invocation_start - 1);
+                                    n_past = std::min(n_past, slot.alora_invocation_start);
                                 }
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    slot.alora_invocation_start < 0 &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
@@ -4304,6 +4297,11 @@ private:
                         }
                     }
 
+                    const bool before_alora = slot.alora_invocation_start > slot.prompt.n_tokens();
+                    if (slot_batched && batch.before_alora != before_alora) {
+                        return;
+                    }
+
                     // note: the prompt timing is advanced in post_decode(), so it does not cover
                     //       the tokens added to the batch below
                     slot.print_timings_pp();
@@ -4331,20 +4329,6 @@ private:
                                 wait_shared = true;
                             }
                         }
-                    }
-
-                    // If using an alora, there may be uncached tokens that come
-                    // before the invocation sequence. When this happens, the
-                    // tokens before the invocation sequence need to be
-                    // processed without the adapter in a separate batch, then
-                    // the adapter needs to be enabled for the remaining tokens.
-                    if (lora_all_alora(slot.lora) && slot.alora_invocation_start - 1 > slot.prompt.n_tokens()) {
-                        SLT_DBG(slot, "processing pre-alora tokens without the adapter (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
-                        const auto & enabled_loras = lora_get_enabled_ids(slot.lora);
-                        GGML_ASSERT(enabled_loras.size() == 1);
-                        alora_scale = slot.lora[enabled_loras[0]].scale;
-                        slot.lora[enabled_loras[0]].scale = 0.0f;
-                        alora_disabled_id = enabled_loras[0];
                     }
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
@@ -4389,6 +4373,7 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
+                        apply_batch_lora(slot, before_alora);
                         queue_tasks.yield_to_queue([&]() {
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                         });
@@ -4440,7 +4425,7 @@ private:
                         // if this is an alora request with pre-invocation
                         // tokens that are not cached, we need to stop filling
                         // this batch at those pre-invocation tokens.
-                        if (alora_scale > 0 && slot.prompt.n_tokens() == slot.alora_invocation_start - 1) {
+                        if (before_alora && slot.prompt.n_tokens() == slot.alora_invocation_start) {
                             SLT_DBG(slot, "stop prompt batch filling at (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
                             break;
                         }
@@ -4495,6 +4480,10 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (n_tokens_cur > 0 && !slot_batched) {
+                        slot_batched = &slot;
+                        batch.before_alora = before_alora;
+                    }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
@@ -4553,10 +4542,6 @@ private:
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
-                }
-
-                if (!slot_batched) {
-                    slot_batched = &slot;
                 }
             });
         }
@@ -4823,6 +4808,16 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
+                if (slot.n_predict_max == 0) {
+                    slot.i_batch = -1;
+                    slot.stats.update_prompt_last();
+                    slot.stop = STOP_TYPE_LIMIT;
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+                    return;
+                }
+
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
@@ -4843,7 +4838,8 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                // Apply grammar before filters such as top-k so probability reporting preserves the distribution.
+                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx, true);
             }
 
             slot.i_batch = -1;
@@ -4901,7 +4897,10 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -4911,27 +4910,25 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
-                    // synthetic acceptance replaces verification entirely, so it comes first
+                if (slot.spec_is_replay) {
+                    // The replay rebuilds model memory. The sampler already accepted this prefix, including the replacement token.
+                    accepted = slot.spec_draft;
+                    const llama_token bonus = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch.back(), true);
+                    common_sampler_accept(slot.smpl.get(), bonus, true);
+                    accepted.push_back(bonus);
+                } else if (!synth_probs.empty()) {
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                            synth_probs, slot.spec_synth_rng);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, true);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, true);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -4957,7 +4954,6 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;
                     }
@@ -4966,8 +4962,6 @@ private:
                 if (trace > 0) {
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
-
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -4982,31 +4976,30 @@ private:
 
             slot.stats.update_gen_last();
 
-            // update how many tokens out of those tested were accepted
-            slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
                 n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
             }
-            for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
-                n_accepted_per_pos[i]++;
-            }
-
-            // add accepted tokens to the prompt
+            // Keep the anchor. Each output token enters the cached prompt when the next token is emitted.
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
-            slot.sampled = ids.back(); // last accepted token
-            SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
-
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-
-            for (size_t i = 0; i < ids.size(); ++i) {
+            size_t n_emitted = 0;
+            for (const llama_token id : ids) {
+                const size_t i = n_emitted++;
+                if (i > 0) {
+                    slot.prompt.tokens.push_back(ids[i - 1]);
+                }
+                if (i < n_accepted) {
+                    ++slot.stats.n_draft_accepted;
+                    if (i < n_accepted_per_pos.size()) {
+                        ++n_accepted_per_pos[i];
+                    }
+                }
                 completion_token_output result;
 
-                result.tok          = ids[i];
+                result.tok          = id;
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
@@ -5018,14 +5011,25 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
-                    slot.print_timings();
-                    send_final_response(slot);
-                    slot.release();
-
-                    return;
+                    break;
                 }
             }
 
+            // The draft boundary includes a replayed replacement token even though it is not a draft hit.
+            common_speculative_accept(spec.get(), slot.id, n_emitted - 1);
+            const llama_pos p0 = slot.prompt.tokens.pos_next();
+            if (n_emitted < ids.size()) {
+                slot.trim_prompt_memory();
+            } else {
+                slot.mem.seq_rm(slot.id, p0, -1);
+            }
+
+            if (!slot.has_next_token) {
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+                return;
+            }
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());

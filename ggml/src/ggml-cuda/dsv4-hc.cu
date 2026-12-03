@@ -245,6 +245,30 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             eps, n_iter);
 }
 
+#ifdef GGML_USE_HIP
+// Each lane mixes four neighboring embedding values, in stream order.
+static __global__ void hc_mix_four(const float4 * x, const float4 * gate, float4 * dst, float scale) {
+    constexpr int vectors_per_row = 2560 / 4;
+    const int first = blockIdx.x * blockDim.x + threadIdx.x;
+    if (first >= vectors_per_row) {
+        return;
+    }
+    const int token = blockIdx.y;
+    const int base = token * (4 * vectors_per_row) + first;
+    float4 sum = make_float4(0, 0, 0, 0);
+#pragma unroll
+    for (int stream = 0; stream < 4; ++stream) {
+        const float4 v = x[base + stream * vectors_per_row];
+        const float4 g = gate[base + stream * vectors_per_row];
+        sum.x += v.x * (1.0f / (1.0f + expf(-g.x)));
+        sum.y += v.y * (1.0f / (1.0f + expf(-g.y)));
+        sum.z += v.z * (1.0f / (1.0f + expf(-g.z)));
+        sum.w += v.w * (1.0f / (1.0f + expf(-g.w)));
+    }
+    dst[token * vectors_per_row + first] = make_float4(sum.x * scale, sum.y * scale, sum.z * scale, sum.w * scale);
+}
+#endif
+
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
@@ -264,6 +288,19 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
+#ifdef GGML_USE_HIP
+    if (gated && hc == 4 && n_embd == 2560 && (n_tokens <= 4 || n_tokens >= 32) && n_tokens <= 1024 &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst) &&
+            ggml_cuda_is_aligned(x, 16) && ggml_cuda_is_aligned(weights, 16) && ggml_cuda_is_aligned(dst, 16) &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151) {
+        const int threads = n_tokens <= 4 ? 64 : 128;
+        const dim3 grid((640 + threads - 1) / threads, n_tokens);
+        hc_mix_four<<<grid, threads, 0, ctx.stream()>>>(static_cast<const float4 *>(x->data),
+                static_cast<const float4 *>(weights->data), static_cast<float4 *>(dst->data), scale);
+        return;
+    }
+#endif
+
     const int block_size = 256;
     const int64_t nr = n_embd * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
@@ -279,6 +316,90 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             nbd0 / sizeof(float), nbd1 / sizeof(float),
             scale);
 }
+
+#ifdef GGML_USE_HIP
+// Keep the combined residual in registers until the next HC mix's RMS normalization.
+// One block handles one (token, stream) row. The 1024-lane reduction matches rms_norm_f32.
+static __global__ void hc_post_norm_four(const float4 * x, const float4 * residual, const float * gate,
+                                         const float4 * gamma, float4 * combined, float4 * normalized,
+                                         int64_t gate_s0, int64_t gate_s1, float gate_in, float gate_out, float eps) {
+    constexpr int width = 2560;
+    constexpr int nv = width / 4;
+    const int lane = threadIdx.x;
+    const int row = blockIdx.x;
+    const int token = row / 4;
+    const int stream = row % 4;
+    float4 v = make_float4(0, 0, 0, 0);
+    float ss = 0.0f;
+    if (lane < nv) {
+        const float p = gate_out * (1.0f / (1.0f + expf(-(gate_in * gate[token*gate_s1 + stream*gate_s0]))));
+        const float4 a = x[token*nv + lane];
+        const float4 b = residual[row*nv + lane];
+        v = make_float4(a.x*p + b.x, a.y*p + b.y, a.z*p + b.z, a.w*p + b.w);
+        combined[row*nv + lane] = v;
+        ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+    __shared__ float partial[32];
+    ss = block_reduce<block_reduce_method::SUM, 1024>(ss, partial);
+    if (lane < nv) {
+        const float inv = rsqrtf(ss / width + eps);
+        const float4 g = gamma[stream*nv + lane];
+        normalized[row*nv + lane] = make_float4((inv*v.x)*g.x, (inv*v.y)*g.y, (inv*v.z)*g.z, (inv*v.w)*g.w);
+    }
+}
+
+bool ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, const ggml_tensor * scale_in,
+                            const ggml_tensor * scale_out, const ggml_tensor * norm, ggml_tensor * mul) {
+    const ggml_tensor * x = post->src[0];
+    const ggml_tensor * residual = post->src[1];
+    const ggml_tensor * gate = scale_in->src[0];
+    const ggml_tensor * gamma = mul->src[1];
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_GFX1151 || post->src[3] ||
+            post->ne[0] != 2560 || post->ne[1] != 4 || (post->ne[2] > 4 && post->ne[2] < 512) || post->ne[2] > 1024 ||
+            post->ne[3] != 1 || norm->src[0] != post || mul->src[0] != norm ||
+            gamma == norm || // the fused kernel never writes the intermediate normalization to memory
+            gamma->ne[0] != 2560 || gamma->ne[1] != 4 || ggml_nrows(gamma) != 4 ||
+            x->ne[0] != 2560 || ggml_nrows(x) != post->ne[2] ||
+            gate->type != GGML_TYPE_F32 || gate->ne[0] != 4 || gate->ne[1] != post->ne[2] ||
+            ggml_nrows(gate) != post->ne[2] ||
+            !ggml_are_same_shape(post, residual) || !ggml_are_same_shape(post, mul)) {
+        return false;
+    }
+    for (const ggml_tensor * t : {x, residual, gamma, (const ggml_tensor *) post, (const ggml_tensor *) mul}) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_cuda_is_aligned(t, 16)) {
+            return false;
+        }
+    }
+    // Both outputs stay live. A row cannot overwrite data still read by another workgroup.
+    const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const uintptr_t x = reinterpret_cast<uintptr_t>(a->data);
+        const uintptr_t y = reinterpret_cast<uintptr_t>(b->data);
+        return x < y + ggml_nbytes(b) && y < x + ggml_nbytes(a);
+    };
+    if (overlap(post, mul)) {
+        return false;
+    }
+    // A lane consumes its residual float4 before it writes either result to that same position.
+    // Adjacent rows are independent. Partial overlaps can cross row or lane boundaries.
+    for (const ggml_tensor * out : {(const ggml_tensor *) post, (const ggml_tensor *) mul}) {
+        if (overlap(residual, out) && residual->data != out->data) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * in : {x, gate, gamma}) {
+        if (overlap(in, post) || overlap(in, mul)) {
+            return false;
+        }
+    }
+    hc_post_norm_four<<<post->ne[2]*4, 1024, 0, ctx.stream()>>>(
+            static_cast<const float4 *>(x->data), static_cast<const float4 *>(residual->data),
+            static_cast<const float *>(gate->data), static_cast<const float4 *>(gamma->data),
+            static_cast<float4 *>(post->data), static_cast<float4 *>(mul->data),
+            gate->nb[0] / sizeof(float), gate->nb[1] / sizeof(float), ggml_get_op_params_f32(scale_in, 0),
+            ggml_get_op_params_f32(scale_out, 0), ggml_get_op_params_f32(norm, 0));
+    return true;
+}
+#endif
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {

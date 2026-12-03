@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -986,6 +988,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
+    std::vector<std::vector<int32_t>> rows_by_seq;
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
@@ -1035,6 +1038,7 @@ protected:
             common_speculative_type type)
         : common_speculative_impl(type, n_seq, params.draft.n_max)
         , params(params.draft)
+        , rows_by_seq(n_seq)
     {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
@@ -1192,21 +1196,7 @@ public:
             return true;
         }
 
-        const int32_t n_tokens = batch_in.size();
-
-        // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
-        std::vector<int32_t> i_batch_beg(n_seq, -1);
-        std::vector<int32_t> i_batch_end(n_seq, -1);
-        for (int32_t k = 0; k < n_tokens; ++k) {
-            const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
-            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
-                continue;
-            }
-            i_batch_end[seq_id] = k;
-            if (i_batch_beg[seq_id] < 0) {
-                i_batch_beg[seq_id] = k;
-            }
-        }
+        batch_in.get_seq_rows(rows_by_seq);
 
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
@@ -1214,15 +1204,17 @@ public:
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] < 0) {
+            const auto & rows = rows_by_seq[seq_id];
+            if (rows.empty()) {
                 continue;
             }
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            const int32_t n_rows = (int32_t) rows.size();
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
             // cache cannot free cells for it - skip it, the draft can jump over the gap
-            const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
-            if (has_embeddings && n_rows > 1 && pos_pinned) {
+            if (has_embeddings && n_rows > 1 && std::all_of(rows.begin() + 1, rows.end(), [&](int32_t row) {
+                    return batch_in.tokens[row].pos[0] == batch_in.tokens[rows.front()].pos[0];
+                })) {
                 continue;
             }
 
@@ -1233,7 +1225,7 @@ public:
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
                     for (int32_t i = 0; i < n_chunk; ++i) {
-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
+                        const int32_t   row        = rows[offset + i];
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
@@ -1259,14 +1251,14 @@ public:
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const float * src = layer + (size_t) rows[offset + i] * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
 
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                    const llama_pos p = batch_in.tokens[rows[offset + i]].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
@@ -1630,6 +1622,7 @@ public:
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    int32_t sampled_n_max = 0;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1649,6 +1642,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+        sampled_n_max = this->params.n_max;
+        if (const char * cap = std::getenv("LLAMA_DFLASH2_SAMPLED_N_MAX")) {
+            const char * end = cap + std::strlen(cap);
+            int32_t n = 0;
+            const auto parsed = std::from_chars(cap, end, n);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && n > 0) {
+                sampled_n_max = std::min(sampled_n_max, std::max(this->params.n_min, n));
+            } else {
+                LOG_WRN("%s: ignoring invalid LLAMA_DFLASH2_SAMPLED_N_MAX\n", __func__);
+            }
+        }
+        if (this->params.probabilistic && sampled_n_max < this->params.n_max) {
+            LOG_INF("%s: up to %d DFlash2 proposals for sampled batches, %d otherwise\n",
+                    __func__, sampled_n_max, this->params.n_max);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1670,6 +1678,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        // The selector reshapes the batch into equal-length blocks. Mixed batches use the full width.
+        const bool shorten = sampled_n_max < params.n_max && params.probabilistic &&
+            std::all_of(dparams.begin(), dparams.end(), [](const common_speculative_draft_params & dp) {
+                return !dp.drafting || dp.result_q != nullptr;
+            });
+        const int32_t n_draft = shorten ? sampled_n_max : params.n_max;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1680,7 +1695,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;

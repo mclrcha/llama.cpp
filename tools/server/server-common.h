@@ -252,6 +252,8 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    int32_t find_last_sequence(const llama_token * sequence, size_t count) const;
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 

@@ -89,7 +89,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     int col = tid % load_cols;
 #pragma unroll
     for (int idx = 0; idx < total_elems; idx += split_d_inner) {
-        if (row < (int)split_d_inner) {
+        if (row < (int)split_d_inner && col < local_n_t + (int)d_conv - 1) {
             smem[row * n_cols + col] = x_block[row * stride_x + col];
         }
 
@@ -127,9 +127,29 @@ template <bool apply_silu>
 static void ssm_conv_f32_cuda(const float * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
                               const int src0_nb2, const int src1_nb1, float * dst, const int dst_nb0, const int dst_nb1,
                               const int dst_nb2, const int64_t nc, const int64_t nr, const int64_t n_t,
-                              const int64_t n_s, cudaStream_t stream) {
+                              const int64_t n_s, cudaStream_t stream, int cc) {
     const int threads = 128;
     GGML_ASSERT(nr % threads == 0);
+
+    auto launch_long = [&](auto NC, auto Channels, auto Tokens) {
+        constexpr int kNC = decltype(NC)::value;
+        constexpr int channels = decltype(Channels)::value;
+        constexpr int tokens = decltype(Tokens)::value;
+        const dim3 blocks(n_s, nr / channels, (n_t + tokens - 1) / tokens);
+        const size_t smem = channels * (kNC - 1 + tokens) * sizeof(float);
+        ssm_conv_long_token_f32<apply_silu, channels, kNC, tokens><<<blocks, channels, smem, stream>>>(
+            src0, src1, bias, src0_nb0, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+    };
+
+    if (cc == GGML_CUDA_CC_GFX1151 && nc == 4 && nr == 10240 && n_t > 32 && n_t <= 1024) {
+        // Shorter time tiles reduce LDS use and expose more independent blocks on Strix Halo.
+        if (n_t < 256) {
+            launch_long(std::integral_constant<int, 4>{}, std::integral_constant<int, 256>{}, std::integral_constant<int, 16>{});
+        } else {
+            launch_long(std::integral_constant<int, 4>{}, std::integral_constant<int, 64>{}, std::integral_constant<int, 8>{});
+        }
+        return;
+    }
 
     auto launch_kernel = [&](auto NC) {
         constexpr int kNC = decltype(NC)::value;
@@ -139,11 +159,7 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
             ggml_cuda_kernel_launch(ssm_conv_f32<apply_silu, threads, kNC>, launch_params, src0, src1, bias, src0_nb0, src0_nb1,
                                                                         src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
         } else {
-            const int64_t split_n_t = 32;
-            dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
-            const size_t  smem_size = threads * (kNC - 1 + split_n_t) * sizeof(float);
-            ssm_conv_long_token_f32<apply_silu, threads, kNC, split_n_t><<<blocks, threads, smem_size, stream>>>(
-                src0, src1, bias, src0_nb0, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+            launch_long(NC, std::integral_constant<int, threads>{}, std::integral_constant<int, 32>{});
         }
     };
 
@@ -198,11 +214,12 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         GGML_ASSERT(ggml_nelements(bias) == nr);
     }
 
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (fuse_silu) {
         ssm_conv_f32_cuda<true>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
-                          out->nb[2], nc, nr, n_t, n_s, stream);
+                          out->nb[2], nc, nr, n_t, n_s, stream, cc);
     } else {
         ssm_conv_f32_cuda<false>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
-                          out->nb[2], nc, nr, n_t, n_s, stream);
+                          out->nb[2], nc, nr, n_t, n_s, stream, cc);
     }
 }

@@ -1140,6 +1140,10 @@ struct common_batch {
     // render entries [off, off + n) into batch, the result is overwritten by the next call
     llama_batch_ext * get_sub_batch(int32_t off, int32_t n);
 
+    // Fill one list per sequence with its original input row indices, including shared rows.
+    // The caller sizes the outer vector to the number of sequences it handles.
+    void get_seq_rows(std::vector<std::vector<int32_t>> & rows_by_seq) const;
+
     // content type of the batch, all entries carry the same combination
     bool has_token() const { return !tokens.empty() && tokens[0].id != LLAMA_TOKEN_NULL; }
     bool has_embd () const { return !tokens.empty() && tokens[0].embd.data != nullptr; }

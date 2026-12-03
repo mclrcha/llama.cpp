@@ -2174,7 +2174,15 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         //       the n-gram architectures have to reject such batches
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
 
-        for (uint32_t j = 0; j < n; ++j) {
+        uint32_t first = 0;
+        if (!by_order && n > 1 && i > 0 && ubatch.seq_id[i-1][0] == seq_id &&
+                (int64_t) ubatch.pos[i-1] + 1 == ubatch.pos[i]) {
+            // The same cache snapshot answered these positions for the previous token.
+            std::copy_n(res.data() + (size_t)(i-1)*n + 1, n - 1, res.data() + (size_t)i*n);
+            first = n - 1;
+        }
+
+        for (uint32_t j = first; j < n; ++j) {
             const llama_pos d = (llama_pos) (n - j);
 
             llama_pos p;

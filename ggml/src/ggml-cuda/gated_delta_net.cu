@@ -24,7 +24,7 @@ struct gdn_replay_args {
     int64_t         st3[4]; // seq stride in floats
 };
 
-template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp>
+template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool columns_first = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
                                      const float * k,
@@ -52,7 +52,8 @@ gated_delta_net_cuda(const float * q,
                                      int64_t       state_slot_stride,
                                      int           K,
                                      const gdn_replay_args rep) {
-    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t h_idx        = columns_first ? blockIdx.z : blockIdx.x;
+    const uint32_t column_group = columns_first ? blockIdx.x : blockIdx.z;
     const uint32_t sequence = blockIdx.y;
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
@@ -66,7 +67,7 @@ gated_delta_net_cuda(const float * q,
     const int lane        = threadIdx.x;
     const int col_in_warp = lane / lanes_per_col;              // column slot within the warp
     const int lane_in_col = lane - col_in_warp * lanes_per_col;  // lane within the column's reduction segment
-    const int col = (blockIdx.z * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
+    const int col = (column_group * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
 
     const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
     const uint32_t iq3 = fastdiv(sequence, rq3_magic);
@@ -162,7 +163,7 @@ gated_delta_net_cuda(const float * q,
         if constexpr (replay && !KDA) {
             if (rep.st[0] != nullptr) {
                 // keep the inputs of this token pending: one CTA per k head writes k, each column its v
-                const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+                const bool first = column_group == 0 && threadIdx.y == 0 && col_in_warp == 0;
                 if (first && h_idx < neqk1_magic.z) {
                     float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
 #pragma unroll
@@ -323,6 +324,21 @@ static void launch_gated_delta_net(
             break;
         }
         case 128: {
+#ifdef GGML_USE_HIP
+            // Neighboring workgroups read the same head while advancing its different state columns.
+            if constexpr (replay && !keep_rs_t && !KDA) {
+                if (H == 48 && n_seqs == 1 && n_tokens >= 512 && n_tokens <= 1024 &&
+                        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_GFX1151) {
+                    const dim3 grid(S_v / gdn_cols_per_warp, 1, H);
+                    const auto params = ggml_cuda_kernel_launch_params(grid, dim3(warp_size), 0, stream);
+                    ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, true, gdn_cols_per_warp, true>, params,
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                        n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                    break;
+                }
+            }
+#endif
             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,

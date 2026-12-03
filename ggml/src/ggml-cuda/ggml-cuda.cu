@@ -34,6 +34,9 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#ifdef GGML_USE_HIP
+#include "ggml-cuda/gfx1151-prefill.cuh"
+#endif
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -62,6 +65,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-dflash2.h"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -2239,6 +2243,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+#ifdef GGML_USE_HIP
+    if (ggml_hip_gfx1151_prefill(ctx, src0, src1, nullptr, dst)) return false;
+#endif
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
@@ -2352,6 +2359,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
+#ifdef GGML_USE_HIP
+    if (ggml_hip_gfx1151_prefill(ctx, src0, src1, ids, dst)) return false;
+#endif
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
@@ -2580,6 +2590,26 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     CUDA_CHECK(cudaGetLastError());
 }
 
+#ifdef GGML_USE_HIP
+static __global__ void dflash2_conv_f32(const float * input, const float * base, const float * dynamic, float * out,
+                                        int channels, int block, int groups, int taps, int coeff_stride) {
+    const int token = blockIdx.y;
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= channels) {
+        return;
+    }
+    const int group = channel / (channels / groups);
+    float sum = 0.0f;
+    for (int tap = 0; tap < taps && tap <= token % block; ++tap) {
+        const float weight = base[tap * channels + channel] + dynamic[token * coeff_stride + tap * groups + group];
+        // Keep the two roundings of the reference graph even with HIP fast-math enabled.
+        float product;
+        asm("v_mul_f32 %0, %1, %2" : "=v"(product) : "v"(weight), "v"(input[(token - tap) * channels + channel]));
+        asm("v_add_f32 %0, %1, %2" : "=v"(sum) : "v"(sum), "v"(product));
+    }
+    out[token * channels + channel] = sum;
+}
+#endif
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -2900,6 +2930,21 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cuda_op_gated_linear_attn(ctx, dst);
             break;
+#ifdef GGML_USE_HIP
+        case GGML_OP_CUSTOM: {
+            if (!ggml_is_dflash2_conv(dst)) {
+                return false;
+            }
+            const ggml_tensor * x = dst->src[0];
+            const ggml_tensor * base = dst->src[1];
+            const ggml_tensor * dynamic = dst->src[2];
+            const dim3 grid((dst->ne[0] + 255) / 256, dst->ne[1]);
+            dflash2_conv_f32<<<grid, 256, 0, ctx.stream()>>>(
+                    (const float *) x->data, (const float *) base->data, (const float *) dynamic->data, (float *) dst->data,
+                    x->ne[0], x->ne[1], dynamic->ne[0], base->ne[1], dynamic->nb[2] / sizeof(float));
+            break;
+        }
+#endif
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
@@ -3204,6 +3249,17 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+#if defined(GGML_USE_HIP) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 2
+    if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_GFX1151) {
+        // On gfx1151, launching an updated HIP executable can fault in the runtime
+        // after recapture. Keep replay for unchanged graphs and rebuild changed chunks.
+        cudaGraphExec_t replacement = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&replacement, cuda_graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphExecDestroy(instance));
+        instance.handle = replacement;
+        return;
+    }
+#endif
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -4617,6 +4673,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
             return true;
+#ifdef GGML_USE_HIP
+        case GGML_OP_CUSTOM:
+            return ggml_is_dflash2_conv(op) && op->ne[1] <= 65535 && ggml_nelements(op) <= INT_MAX &&
+                ggml_nelements(op->src[1]) <= INT_MAX && ggml_nbytes(op->src[2]) / sizeof(float) <= INT_MAX;
+#endif
         case GGML_OP_GATED_DELTA_NET:
             return ggml_are_same_stride(op->src[0], op->src[1]);
         case GGML_OP_DSV4_HC_COMB:

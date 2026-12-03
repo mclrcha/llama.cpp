@@ -529,6 +529,18 @@ static void rms_norm_f32_dispatch(
             && ggml_cuda_is_aligned(add_t, 4*sizeof(T_add));
     }
 
+#ifdef GGML_USE_HIP
+    if constexpr (std::is_same<T, float>::value && !do_add && !do_scale) {
+        const int64_t rows = int64_t(blocks_num.x) * nchannels * nsamples;
+        if (vec && ncols == 2560 && rows >= 128 && rows <= 1792 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_GFX1151) {
+            // 128 lanes cover 640 float4s. Larger working sets favor the original launch.
+            RMS_NORM_LAUNCH(128, 5, true);
+            return;
+        }
+    }
+#endif
+
     const int n4 = ncols / 4;
     if (vec) {
         if (n4 <= 32) {

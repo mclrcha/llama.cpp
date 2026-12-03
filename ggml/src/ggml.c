@@ -7,6 +7,7 @@
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml-dflash2.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -6295,6 +6296,57 @@ struct ggml_tensor * ggml_custom_4d(
     }
 
     return result;
+}
+
+static void ggml_dflash2_conv_reference(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(userdata);
+    const struct ggml_tensor * x = dst->src[0];
+    const struct ggml_tensor * base = dst->src[1];
+    const struct ggml_tensor * dynamic = dst->src[2];
+    const int64_t channels = x->ne[0];
+    const int64_t block = x->ne[1];
+    const int64_t groups = dynamic->ne[0];
+    const float * input = x->data;
+    const float * weights = base->data;
+    float * out = dst->data;
+    const int64_t count = ggml_nelements(dst);
+
+    for (int64_t i = ith; i < count; i += nth) {
+        const int64_t token = i / channels;
+        const int64_t channel = i % channels;
+        const int64_t group = channel / (channels / groups);
+        const float * coeffs = (const float *) ((const char *) dynamic->data + token * dynamic->nb[2]);
+        float sum = 0.0f;
+        for (int64_t tap = 0; tap < base->ne[1] && tap <= token % block; ++tap) {
+            const float weight = weights[tap * channels + channel] + coeffs[tap * groups + group];
+            // The unfused graph materializes each product before adding the next tap.
+            volatile float product = weight * input[(token - tap) * channels + channel];
+            sum += product;
+        }
+        out[i] = sum;
+    }
+}
+
+struct ggml_tensor * ggml_dflash2_conv(struct ggml_context * ctx, struct ggml_tensor * x,
+                                      struct ggml_tensor * base, struct ggml_tensor * dynamic) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(base));
+    GGML_ASSERT(dynamic->nb[0] == sizeof(float) && dynamic->nb[1] == sizeof(float) * dynamic->ne[0]);
+    GGML_ASSERT(x->ne[3] == 1 && base->ne[2] == 1 && base->ne[3] == 1 && dynamic->ne[3] == 1);
+    GGML_ASSERT(x->ne[0] == base->ne[0] && dynamic->ne[0] > 0 && x->ne[0] % dynamic->ne[0] == 0);
+    GGML_ASSERT(base->ne[1] == dynamic->ne[1] && dynamic->ne[2] == x->ne[1] * x->ne[2]);
+    struct ggml_tensor * args[] = { x, base, dynamic };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, x->ne[0], dynamic->ne[2], 1, 1, args, 3,
+                          ggml_dflash2_conv_reference, GGML_N_TASKS_MAX, NULL);
+}
+
+bool ggml_is_dflash2_conv(const struct ggml_tensor * tensor) {
+    if (tensor->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    struct ggml_custom_op_params params;
+    memcpy(&params, tensor->op_params, sizeof(params));
+    return params.fun == ggml_dflash2_conv_reference;
 }
 
 struct ggml_tensor * ggml_custom_inplace(

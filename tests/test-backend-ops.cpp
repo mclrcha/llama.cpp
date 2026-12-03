@@ -19,6 +19,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-dflash2.h"
 
 #include <algorithm>
 #include <atomic>
@@ -5381,6 +5382,23 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_post_norm : public test_dsv4_hc_post {
+    const bool square;
+
+    explicit test_dsv4_hc_post_norm(bool square)
+        : test_dsv4_hc_post(2560, 1, true, true), square(square) {}
+
+    std::string op_desc(ggml_tensor *) override { return "DSV4_HC_POST_NORM"; }
+    std::string vars() override { return VAR_TO_STR(square); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * post = test_dsv4_hc_post::build_graph(ctx);
+        ggml_tensor * norm = ggml_rms_norm(ctx, post, 1e-5f);
+        ggml_tensor * gamma = square ? norm : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        return ggml_mul(ctx, norm, gamma);
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -5469,6 +5487,31 @@ struct test_dsv4_hc_chain : public test_case {
     }
 };
 
+
+struct test_dflash2_conv : public test_case {
+    int block;
+    int sequences;
+    int side;
+
+    test_dflash2_conv(int block, int sequences, int side) : block(block), sequences(sequences), side(side) {}
+
+    std::string op_desc(ggml_tensor *) override { return "DFLASH2_CONV"; }
+    std::string vars() override { return VARS_TO_STR3(block, sequences, side); }
+    double max_nmse_err() override { return 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int channels = 2560;
+        constexpr int groups = channels / 32;
+        constexpr int taps = 3;
+        const int tokens = block * sequences;
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, block, sequences);
+        auto * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, taps, 2);
+        auto * dynamic = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, groups, taps, 2, tokens);
+        auto * b = ggml_view_2d(ctx, weights, channels, taps, weights->nb[1], side * weights->nb[2]);
+        auto * c = ggml_view_3d(ctx, dynamic, groups, taps, tokens, dynamic->nb[1], dynamic->nb[3], side * dynamic->nb[2]);
+        return ggml_dflash2_conv(ctx, x, b, c);
+    }
+};
 
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
@@ -12220,6 +12263,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_norm(false));
+    test_cases.emplace_back(new test_dsv4_hc_post_norm(true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
@@ -13334,6 +13379,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {128, 256}) {
             test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 64));
             test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, true,  true, mode, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 64));
+        }
+    }
+
+    for (int block : {1, 2, 4, 8}) {
+        for (int side : {0, 1}) {
+            test_cases.emplace_back(new test_dflash2_conv(block, 2, side));
         }
     }
 

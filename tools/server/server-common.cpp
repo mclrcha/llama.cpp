@@ -347,7 +347,7 @@ bool are_lora_equal(
 std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras) {
     std::vector<size_t> enabled_ids;
     for (size_t i = 0; i < loras.size(); ++i) {
-        if (loras[i].scale > 0) {
+        if (loras[i].scale != 0.0f) {
             enabled_ids.push_back(i);
         }
     }
@@ -794,6 +794,14 @@ llama_tokens server_tokens::get_text_tokens() const {
         }
     }
     return res;
+}
+
+int32_t server_tokens::find_last_sequence(const llama_token * sequence, size_t count) const {
+    if (count == 0) {
+        return -1;
+    }
+    const auto it = std::find_end(tokens.begin(), tokens.end(), sequence, sequence + count);
+    return it == tokens.end() ? -1 : static_cast<int32_t>(it - tokens.begin());
 }
 
 void server_tokens::set_token(llama_pos pos, llama_token id) {

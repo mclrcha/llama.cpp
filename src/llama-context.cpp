@@ -883,6 +883,7 @@ void llama_context::sched_reserve() {
     // reserve worst-case graph
     int n_splits_pp        = -1;
     int n_nodes_pp         = -1;
+    uint32_t n_rows_pp     = n_tokens;
     int n_inputs_pp        = -1;
     int n_input_tensors_pp = -1;
 
@@ -895,7 +896,7 @@ void llama_context::sched_reserve() {
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+        auto * gf = graph_reserve_pp(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
@@ -906,7 +907,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve_pp(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -918,6 +919,9 @@ void llama_context::sched_reserve() {
         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_pp = this->n_input_tensors;
 
+        if (const auto * tokens = get_gf_res_reserve()->get_inp_tokens()) {
+            n_rows_pp = tokens->ne[0];
+        }
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
     }
 
@@ -952,7 +956,7 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve_pp(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
         };
 
         if (!gf) {
@@ -983,7 +987,7 @@ void llama_context::sched_reserve() {
 
         LLAMA_LOG_INFO("%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
                 __func__,
-                diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
+                diff ? format(" (pp bs=%u, tg bs=%u)", n_rows_pp, n_seqs).c_str() : "",
                 val(n_nodes_pp, n_nodes_tg).c_str(),
                 val(n_splits_pp, n_splits_tg).c_str(),
                 val(n_inputs_pp, n_inputs_tg).c_str(),
@@ -1130,8 +1134,17 @@ void llama_context::gdn_journal_commit() {
         gdn_journal_flush();
         return;
     }
-    ggml_backend_synchronize(gdn_backend);
-    GGML_ASSERT(gdn_memory->commit_gdn_rollback(gdn_seq, rollback));
+    static const bool async_copy = [] {
+        const char * value = std::getenv("LLAMA_GDN_ASYNC_COPY");
+        return !value || std::atoi(value) != 0;
+    }();
+    if (!async_copy) {
+        ggml_backend_synchronize(gdn_backend);
+    }
+    GGML_ASSERT(gdn_memory->commit_gdn_rollback(gdn_seq, rollback, async_copy ? gdn_backend : nullptr));
+    if (async_copy) {
+        ggml_backend_synchronize(gdn_backend);
+    }
     ++gdn_commits;
     gdn_seq = -1;
 }
@@ -1235,7 +1248,7 @@ bool llama_context::memory_update(bool optimize) {
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
+        auto * gf = graph_reserve_pp(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
@@ -1251,6 +1264,8 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
     logits_lazy_materialize();
+    // The caller can modify every returned row.
+    std::fill(logits_topk_valid.begin(), logits_topk_valid.end(), 0);
 
     return logits.data;
 }
@@ -1262,7 +1277,19 @@ void llama_context::logits_lazy_materialize() {
     logits_lazy.active = false;
     const int64_t n_vocab = model.vocab.n_tokens();
     ggml_backend_sched_synchronize(sched.get());
-    ggml_backend_tensor_get(logits_lazy.t, logits.data + logits_lazy.row0*n_vocab, 0, logits_lazy.n*n_vocab*sizeof(float));
+    // Preserve rows already returned by get_logits_ith(), which the caller may have edited.
+    for (int64_t row = 0; row < logits_lazy.n;) {
+        if (logits_lazy.fetched[row]) {
+            ++row;
+            continue;
+        }
+        const int64_t first = row;
+        while (row < logits_lazy.n && !logits_lazy.fetched[row]) {
+            ++row;
+        }
+        ggml_backend_tensor_get(logits_lazy.t, logits.data + (logits_lazy.row0 + first)*n_vocab,
+                first*n_vocab*sizeof(float), (row - first)*n_vocab*sizeof(float));
+    }
 }
 
 bool llama_context::get_logits_topk_ith(int32_t i, int32_t & k, const llama_token *& ids, const float *& vals) {
@@ -1330,6 +1357,9 @@ float * llama_context::get_logits_ith(int32_t i) {
             ggml_backend_tensor_get(logits_lazy.t, logits.data + j*n_vocab, (j - logits_lazy.row0)*n_vocab*sizeof(float),
                 n_vocab*sizeof(float));
             logits_lazy.fetched[j - logits_lazy.row0] = 1;
+        }
+        if ((size_t) j < logits_topk_valid.size()) {
+            logits_topk_valid[j] = 0;
         }
         return logits.data + j*n_vocab;
     } catch (const std::exception & err) {
@@ -1661,7 +1691,7 @@ bool llama_context::supports_embd_row() const {
     }
 
     const ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
-    if (src == nullptr) {
+    if (src == nullptr || src->ne[0] != model.hparams.n_embd_inp_enc()) {
         return false;
     }
 
@@ -3255,8 +3285,46 @@ static void ubatch_prepare_reserve(
     }
 }
 
+ggml_cgraph * llama_context::graph_reserve_pp(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    if (!cparams.ctx_other || cparams.training || llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_DFLASH2) {
+        return graph_reserve(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes);
+    }
+
+    // DFlash2 prefills the draft KV with target features. Only the short mask
+    // block projects to the vocabulary. Account for both on every backend.
+    std::vector<size_t> measured(sizes ? backend_ptrs.size() : 0);
+    if (sizes) {
+        std::fill_n(sizes, measured.size(), size_t(0));
+    }
+    auto reserve = [&](uint32_t rows, reserve_input input) {
+        auto * gf = graph_reserve_input(rows, n_seqs, std::min(rows, n_outputs), mctx,
+                split_only, sizes ? measured.data() : nullptr, input);
+        for (size_t i = 0; i < measured.size(); ++i) {
+            sizes[i] = std::max(sizes[i], measured[i]);
+        }
+        return gf;
+    };
+
+    if (!reserve(n_tokens, reserve_input::host_features)) {
+        return nullptr;
+    }
+    if (supports_embd_row() && !reserve(n_tokens, reserve_input::device_rows)) {
+        return nullptr;
+    }
+    // Return the token graph: callers inspect its logits to size output storage.
+    const uint32_t block_rows = std::min<uint64_t>(n_tokens, uint64_t(n_seqs) * model.hparams.dflash_block_size);
+    return reserve(block_rows, reserve_input::tokens);
+}
+
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    return graph_reserve_input(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes, reserve_input::tokens);
+}
+
+ggml_cgraph * llama_context::graph_reserve_input(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only, size_t * sizes, reserve_input input) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3282,6 +3350,18 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+
+    // Reserve graphs are only constructed, never executed. The feature pointer
+    // selects the input kind; its dimensions come from the model and n_tokens.
+    if (input == reserve_input::host_features) {
+        ubatch.data->embd.resize(1);
+        ubatch.embd  = ubatch.data->embd.data();
+        ubatch.token = nullptr;
+    } else if (input == reserve_input::device_rows) {
+        ubatch.data->embd_row.resize(n_tokens);
+        ubatch.embd_row = ubatch.data->embd_row.data();
+        ubatch.token    = nullptr;
+    }
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 

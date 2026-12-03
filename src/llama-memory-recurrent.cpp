@@ -500,7 +500,7 @@ bool llama_memory_recurrent::get_gdn_rollback(llama_seq_id seq_id, int & rollbac
     return true;
 }
 
-bool llama_memory_recurrent::commit_gdn_rollback(llama_seq_id seq_id, int expected_idx) {
+bool llama_memory_recurrent::commit_gdn_rollback(llama_seq_id seq_id, int expected_idx, ggml_backend_t backend) {
     int rollback = -1;
     if (!get_gdn_rollback(seq_id, rollback) || rollback != expected_idx) { return false; }
     if (rollback > 0) {
@@ -517,7 +517,11 @@ bool llama_memory_recurrent::commit_gdn_rollback(llama_seq_id seq_id, int expect
                 src.data = static_cast<char *>(tensor->data) + source*tensor->nb[1];
                 ggml_tensor dst = src;
                 dst.data = static_cast<char *>(tensor->data) + size_t(tail)*tensor->nb[1];
-                ggml_backend_tensor_copy(&src, &dst);
+                if (backend) {
+                    ggml_backend_tensor_copy_async(backend, backend, &src, &dst);
+                } else {
+                    ggml_backend_tensor_copy(&src, &dst);
+                }
             }
         }
     }

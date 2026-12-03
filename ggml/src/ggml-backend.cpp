@@ -24,6 +24,10 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #ifdef __APPLE__
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -2577,7 +2581,13 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         for (size_t w = 0; w < n_words; ++w) {
             ggml_bitset_t bits = sched->hash_set.used[w];
             while (bits) {
-                const size_t i = (w << BITSET_SHR) + (size_t) __builtin_ctz(bits);
+#if defined(_MSC_VER)
+                unsigned long bit;
+                _BitScanForward(&bit, bits);
+#else
+                const int bit = __builtin_ctz(bits);
+#endif
+                const size_t i = (w << BITSET_SHR) + (size_t) bit;
                 bits &= bits - 1;
                 sched->hv_tensor_backend_ids[i]   = -1;
                 sched->hv_tensor_requires_copy[i] = false;

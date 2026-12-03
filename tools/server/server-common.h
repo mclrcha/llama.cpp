@@ -32,6 +32,7 @@ using server_checkpoint_list = std::list<std::shared_ptr<const common_prompt_che
 
 // Keep useful branch points while retaining the chronological checkpoint order.
 server_checkpoint_list::iterator server_checkpoint_victim(server_checkpoint_list & checkpoints);
+int64_t server_checkpoint_branch_position(int64_t n_prefix, int64_t n_past, int64_t n_prompt, int64_t n_ubatch);
 
 #define SLT_DBG(slot, fmt, ...) LOG_DBG("slot %12.*s: id %2d | task %d | " fmt, 12, __func__, (slot).id, ((slot).task ? (slot).task->id : -1), __VA_ARGS__)
 #define SLT_TRC(slot, fmt, ...) LOG_TRC("slot %12.*s: id %2d | task %d | " fmt, 12, __func__, (slot).id, ((slot).task ? (slot).task->id : -1), __VA_ARGS__)

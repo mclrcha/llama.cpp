@@ -266,6 +266,7 @@ struct server_batch {
 
 struct server_slot {
     int id;
+    int64_t checkpoint_branch_pos = -1;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -396,6 +397,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        checkpoint_branch_pos = -1;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -438,6 +440,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        checkpoint_branch_pos = -1;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -3807,6 +3810,7 @@ private:
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
+                slot.prompt.branch_hint = -1;
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
                 // add generated tokens to cache
@@ -4294,6 +4298,25 @@ private:
                                     }
                                 }
                             }
+                            static const bool branch_checkpoint = [] {
+                                const char * value = getenv("LLAMA_CHECKPOINT_BRANCH");
+                                return !value || std::atoi(value) != 0;
+                            }();
+                            if (branch_checkpoint && params_base.n_ctx_checkpoints > 1 && !input_tokens.has_mtmd &&
+                                    slot.lora.empty() && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                                const int n_ubatch = llama_n_ubatch(ctx_tgt);
+                                if (slot.task->params.n_cache_reuse == 0 && slot.task->n_tokens_shared == 0) {
+                                    slot.checkpoint_branch_pos = slot.prompt.checkpoint_branch_position(
+                                        n_prefix, n_past, slot.task->n_tokens(), n_ubatch);
+                                } else {
+                                    // Reused chunks and shared-prompt limits can produce an artificial branch position.
+                                    slot.prompt.branch_hint = -1;
+                                    slot.checkpoint_branch_pos = server_checkpoint_branch_position(
+                                        n_prefix, n_past, slot.task->n_tokens(), n_ubatch);
+                                }
+                            } else {
+                                slot.prompt.branch_hint = -1;
+                            }
                         }
 
                         // [TAG_PROMPT_LOGITS]
@@ -4488,6 +4511,10 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        if (do_checkpoint && slot.prompt.n_tokens() == slot.checkpoint_branch_pos) {
+                            break;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -4524,6 +4551,7 @@ private:
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+                    const bool is_branch_point = n_tokens_start == slot.checkpoint_branch_pos;
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
@@ -4551,7 +4579,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !is_branch_point) {
                             do_checkpoint = false;
                         }
                     }
@@ -4571,7 +4599,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_prompt_end || is_branch_point ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -4579,6 +4607,11 @@ private:
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        if (is_branch_point) {
+                            slot.prompt.checkpoints.back()->reuse_count = std::max<uint32_t>(
+                                1, slot.prompt.checkpoints.back()->reuse_count);
+                            slot.checkpoint_branch_pos = -1;
+                        }
                     }
                 }
 

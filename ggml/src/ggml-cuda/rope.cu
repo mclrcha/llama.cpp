@@ -203,9 +203,11 @@ static __global__ void rope_neox(const T *            x,
 // v_fma_mix (rounded once, to f16), which differs from the unfused rope (f32 result) + set_rows (f32 -> f16).
 template <typename D>
 static __device__ __forceinline__ D rope_store_cast(float v) {
+#if defined(GGML_USE_HIP)
     if constexpr (!std::is_same_v<D, float>) {
         asm volatile("" : "+v"(v));
     }
+#endif
     return ggml_cuda_cast<D>(v);
 }
 

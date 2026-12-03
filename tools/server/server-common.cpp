@@ -63,6 +63,14 @@ server_checkpoint_list::iterator server_checkpoint_victim(server_checkpoint_list
     return victim;
 }
 
+int64_t server_checkpoint_branch_position(int64_t n_prefix, int64_t n_past, int64_t n_prompt, int64_t n_ubatch) {
+    if (n_past < 0 || n_prefix <= n_past || n_prefix >= n_prompt || n_ubatch <= 0) {
+        return -1;
+    }
+    const int64_t steps = (n_prefix - n_past)/n_ubatch;
+    return steps > 0 ? n_past + steps*n_ubatch : -1;
+}
+
 std::filesystem::path get_server_exec_path() {
 #if defined(_WIN32)
     wchar_t buf[32768] = { 0 };  // Large buffer to handle long paths

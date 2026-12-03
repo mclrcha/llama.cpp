@@ -605,6 +605,35 @@ static void test_decision_escape(testing & t) {
     });
 }
 
+static void test_checkpoint_branch_position(testing & t) {
+    t.assert_equal("recover prefix after rollback", int64_t(8192), server_checkpoint_branch_position(9000, 2048, 20000, 2048));
+    t.assert_equal("align to restored state", int64_t(8188), server_checkpoint_branch_position(9000, 4092, 20000, 2048));
+    t.assert_equal("full prompt reset", int64_t(8192), server_checkpoint_branch_position(9000, 0, 20000, 2048));
+    t.assert_equal("already reused", int64_t(-1), server_checkpoint_branch_position(9000, 9000, 20000, 2048));
+    t.assert_equal("small remaining gap", int64_t(-1), server_checkpoint_branch_position(9000, 8192, 20000, 2048));
+    t.assert_equal("identical prompt", int64_t(-1), server_checkpoint_branch_position(9000, 2048, 9000, 2048));
+    t.assert_equal("invalid batch", int64_t(-1), server_checkpoint_branch_position(9000, 2048, 20000, 0));
+
+    server_prompt p;
+    p.tokens = server_tokens(llama_tokens(9200, 1), false);
+    t.assert_equal("one sub-batch rollback", int64_t(-1), p.checkpoint_branch_position(9000, 7009, 9300, 2048));
+    server_prompt_cache cache(1, 0);
+    auto * saved = cache.alloc(p, 8, 8);
+    t.assert_true("prompt stored", saved != nullptr);
+    if (saved) {
+        t.assert_equal("repeat after cache restore", int64_t(9000),
+                       saved->prompt.checkpoint_branch_position(9000, 7009, 9300, 2048));
+    }
+    t.assert_equal("ignore cheap rollback", int64_t(-1), p.checkpoint_branch_position(9000, 8998, 9300, 2048));
+    t.assert_equal("different prefix at same depth after switch", int64_t(-1), p.checkpoint_branch_position(10, 0, 9300, 2048));
+    t.assert_equal("old divergence discarded", int64_t(-1), p.checkpoint_branch_position(9000, 7009, 9300, 2048));
+    t.assert_equal("same branch observed twice", int64_t(9000), p.checkpoint_branch_position(9000, 7009, 9300, 2048));
+    t.assert_equal("identical input", int64_t(-1), p.checkpoint_branch_position(9000, 7009, 9000, 2048));
+    t.assert_equal("extension of entire cached prompt", int64_t(-1), p.checkpoint_branch_position(9200, 7209, 9300, 2048));
+    p.clear();
+    t.assert_equal("clearing slot forgets divergence", int64_t(-1), p.branch_hint);
+}
+
 static void test_checkpoint_retention(testing & t) {
     server_checkpoint_list checkpoints;
     t.assert_true("empty", server_checkpoint_victim(checkpoints) == checkpoints.end());
@@ -1046,6 +1075,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",   test_server_pipe);
     t.test("decision_escape", test_decision_escape);
     t.test("checkpoint_retention", test_checkpoint_retention);
+    t.test("checkpoint_branch_position", test_checkpoint_branch_position);
     t.test("dynamic_draft_vocab", test_dynamic_draft_vocab);
     t.test("graph_reuse_sampler_sequences", test_graph_reuse_sampler_sequences);
     t.test("rerank_template", test_rerank_template);

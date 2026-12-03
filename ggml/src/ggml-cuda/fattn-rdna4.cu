@@ -559,7 +559,10 @@ static __global__ void fattn_rdna4_d256(
 static int fattn_rdna4_min_tokens() {
     static const int v = [] {
         const char * env = getenv("GGML_HIP_FA_D256");
-        return env ? std::atoi(env) : 256; // 0 disables, otherwise minimum number of tokens
+        // Even a short prompt suffix can attend a long KV cache. The generic WMMA
+        // kernel accumulates P*V in f16 here and can lose contributions from later keys.
+        // Vector/tile decode dispatch is independent of this prefill threshold.
+        return env ? std::atoi(env) : 1; // 0 disables, otherwise minimum number of tokens
     }();
     return v;
 }
@@ -860,7 +863,7 @@ constexpr int smem(const int nwd) { return K_BYTES + VT_BYTES + nwd*256*4; }
 }
 
 
-template <int NWD>
+template <int NWD, bool group_v_loads = false, bool split_queries = false>
 __launch_bounds__(NWD*WARP_SIZE, 1)
 static __global__ void fattn_rdna4_dec_q8(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
@@ -888,10 +891,11 @@ static __global__ void fattn_rdna4_dec_q8(
     const int kvh  = blockIdx.x;
     const int part = blockIdx.y;
     const int np   = gridDim.y;
-    const int seq  = blockIdx.z;
+    // A single-sequence prefill suffix can span multiple groups of Q columns per KV head.
+    const int seq  = split_queries ? 0 : blockIdx.z;
 
     // Column of the Q/S/O values held by this lane: Q head kvh*gqa + jh, token jt.
-    const int  jc   = 16*g + lq;
+    const int  jc   = (split_queries ? int(blockIdx.z)*(8*NWD) : 0) + 16*g + lq;
     const int  jh   = jc / ne01;
     const int  jt   = jc - jh*ne01;
     const bool j_ok = jh < gqa;
@@ -922,8 +926,7 @@ static __global__ void fattn_rdna4_dec_q8(
 
     // Register staging of the next K/V tile as q8_0 (the rows are only 2 byte aligned, RDNA4 handles unaligned loads):
     // K: rows (tid >> 4) + 8 i, head dims [16 lq, 16 lq + 16): scale and 16 quants.
-    // V: rows 2 lq and 2 lq + 1, head dims [8 cv, 8 cv + 8) with cv = 8 w + h + 2 i: scale and 8 quants per row. The half
-    //    waves are 8 head dims apart: no bank conflicts on the transposed store.
+    // V: scale and 8 quants at the same head dimension of two adjacent rows.
     const int krow = tid >> 4;
     const int kd_o = (lq >> 1)*QB;
     const int kq_o = kd_o + 2 + 16*(lq & 1);
@@ -935,6 +938,12 @@ static __global__ void fattn_rdna4_dec_q8(
         int2 vq1[4];
         half vd0[4];
         half vd1[4];
+    };
+    // In long five-token verification batches, four neighboring lanes load the
+    // four 8-value slices of a q8_0 block from the same pair of V rows.
+    const int v_pair = group_v_loads ? lane/4 + 8*(w & 1) : lq;
+    auto v_group = [&](int i) {
+        return group_v_loads ? lane%4 + 4*(w/2) + 8*i : 8*w + h + 2*i;
     };
     auto load_tile = [&](stage & st, const int kv0) {
         st.m = *(const int4 *) (mrow + int64_t(kv0 + 16*c + 8*h)*sizeof(half));
@@ -949,8 +958,8 @@ static __global__ void fattn_rdna4_dec_q8(
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int cv = 8*w + h + 2*i;
-            const char * vr = Vh + int64_t(kv0 + 2*lq)*nb21 + (cv >> 2)*QB;
+            const int cv = v_group(i);
+            const char * vr = Vh + int64_t(kv0 + 2*v_pair)*nb21 + (cv >> 2)*QB;
             st.vd0[i] = *(const half *) (vr);
             st.vd1[i] = *(const half *) (vr + nb21);
             st.vq0[i] = *(const int2 *) (vr        + 2 + 8*(cv & 3));
@@ -985,16 +994,16 @@ static __global__ void fattn_rdna4_dec_q8(
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            // Head dim e of rows 2 lq and 2 lq + 1 packed as one 32 bit word.
-            const int cv = 8*w + h + 2*i;
+            // Pack the same head dimension from two adjacent rows into one 32-bit word.
+            const int cv = v_group(i);
             half2 a[4];
             half2 b[4];
             fattn_r4d_dequant8(st.vq0[i], st.vd0[i], a);
             fattn_r4d_dequant8(st.vq1[i], st.vd1[i], b);
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                *(half2 *) (sVT + (8*cv + 2*e    )*VT_STRIDE + 2*lq) = make_half2(__low2half(a[e]),  __low2half(b[e]));
-                *(half2 *) (sVT + (8*cv + 2*e + 1)*VT_STRIDE + 2*lq) = make_half2(__high2half(a[e]), __high2half(b[e]));
+                *(half2 *) (sVT + (8*cv + 2*e    )*VT_STRIDE + 2*v_pair) = make_half2(__low2half(a[e]),  __low2half(b[e]));
+                *(half2 *) (sVT + (8*cv + 2*e + 1)*VT_STRIDE + 2*v_pair) = make_half2(__high2half(a[e]), __high2half(b[e]));
             }
         }
         }
@@ -1173,7 +1182,7 @@ static int fattn_rdna4_dec_env(const char * name, const int def) {
     return env ? std::atoi(env) : def;
 }
 
-bool ggml_cuda_flash_attn_ext_rdna4_dec_supported(int device, const ggml_tensor * dst) {
+bool ggml_cuda_flash_attn_ext_rdna4_dec_supported(int device, const ggml_tensor * dst, bool suffix_only) {
 #if defined(GGML_USE_HIP)
     // GGML_HIP_FA_DEC=0 disables, GGML_HIP_FA_DEC_MIN_KV: minimum number of KV cells
     static const bool enabled = fattn_rdna4_dec_env("GGML_HIP_FA_DEC", 1) != 0;
@@ -1205,7 +1214,17 @@ bool ggml_cuda_flash_attn_ext_rdna4_dec_supported(int device, const ggml_tensor 
         return false;
     }
     if (K->ne[1] < min_kv || K->ne[1] % fattn_r4d::BC != 0 || K->ne[1] != V->ne[1] || K->ne[2] != V->ne[2] ||
-            Q->ne[2] % K->ne[2] != 0 || Q->ne[1]*(Q->ne[2]/K->ne[2]) > 64) {
+            Q->ne[2] % K->ne[2] != 0) {
+        return false;
+    }
+    // Short suffixes leave too few query tiles to fill the GPU on a deep cache.
+    // Split over keys and groups of up to 64 (head, token) columns for this Qwen geometry.
+    const bool suffix = Q->ne[3] == 1 && Q->ne[2] == 24 && K->ne[2] == 4 &&
+            Q->ne[1] >= 9 && Q->ne[1] <= 64 && K->ne[1] >= 32768;
+    if ((suffix_only || Q->ne[1]*(Q->ne[2]/K->ne[2]) > 64) && !suffix) {
+        return false;
+    }
+    if (Q->nb[1] > INT_MAX || Q->nb[2] > INT_MAX || mask->nb[1] > INT_MAX) {
         return false;
     }
     if (K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
@@ -1214,7 +1233,8 @@ bool ggml_cuda_flash_attn_ext_rdna4_dec_supported(int device, const ggml_tensor 
     if (Q->nb[0] != sizeof(float) || Q->nb[1] % 16 || Q->nb[2] % 16 || Q->nb[3] % 16 || (uintptr_t) Q->data % 16) {
         return false;
     }
-    if (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3]) ||
+    if (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(ggml_fp16_t) || mask->ne[2] != 1 ||
+            (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3]) ||
             mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] || mask->nb[1] % 16 || (uintptr_t) mask->data % 16) {
         return false;
     }
@@ -1227,7 +1247,7 @@ bool ggml_cuda_flash_attn_ext_rdna4_dec_supported(int device, const ggml_tensor 
     }
     return true;
 #else
-    GGML_UNUSED_VARS(device, dst);
+    GGML_UNUSED_VARS(device, dst, suffix_only);
     return false;
 #endif // defined(GGML_USE_HIP)
 }
@@ -1255,7 +1275,9 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
     // with at least 8 steps per part.
     static const int pb_env  = fattn_rdna4_dec_env("GGML_HIP_FA_DEC_PB", 0);
     static const int bps_env = fattn_rdna4_dec_env("GGML_HIP_FA_DEC_BPS", 2);
-    const int ntiles = K->ne[2]*ne03;
+    const int ncols = ne01*gqa;
+    const int query_groups = (ncols + 63)/64;
+    const int ntiles = K->ne[2]*ne03*query_groups;
     int pb = pb_env > 0 ? pb_env : (bps_env*nsm + ntiles - 1)/ntiles;
     pb = std::max(1, std::min(pb, pb_env > 0 ? nsteps : nsteps/8));
 
@@ -1268,11 +1290,25 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
     }
 
     const int64_t nb33 = mask->ne[3] > 1 ? mask->nb[3] : 0;
-    const dim3 grid(K->ne[2], pb, ne03);
-    const int ncols = ne01*gqa;
+    const dim3 grid(K->ne[2], pb, ne03*query_groups);
     auto launch = [&](auto nwd) {
         constexpr int NWD = decltype(nwd)::value;
-        fattn_rdna4_dec_q8<NWD><<<grid, dim3(WARP_SIZE, NWD), fattn_r4d::smem(NWD), stream>>>(
+        auto kernel = fattn_rdna4_dec_q8<NWD>;
+        if constexpr (NWD == 8) {
+            if (query_groups > 1) {
+                GGML_ASSERT(ne03 == 1);
+                kernel = fattn_rdna4_dec_q8<NWD, false, true>;
+            }
+        }
+        if constexpr (NWD == fattn_r4d::NW) {
+            const size_t head_bytes = ggml_row_size(K->type, fattn_r4d::D);
+            if (ne01 == 5 && gqa == 6 && K->ne[2] == 4 && K->ne[1] >= 131072 &&
+                    K->nb[2] == head_bytes && V->nb[2] == head_bytes &&
+                    K->nb[1] == 4*head_bytes && V->nb[1] == 4*head_bytes) {
+                kernel = fattn_rdna4_dec_q8<NWD, true>;
+            }
+        }
+        kernel<<<grid, dim3(WARP_SIZE, NWD), fattn_r4d::smem(NWD), stream>>>(
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, out, dst_meta.ptr,
             scale, ne01, ne02, gqa, nsteps, Q->nb[1], Q->nb[2], Q->nb[3],
             K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], mask->nb[1], nb33);
@@ -1282,13 +1318,14 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
     } else if (ncols <= 48) {
         launch(std::integral_constant<int, 6>{});
     } else {
-        GGML_ASSERT(ncols <= 64);
         launch(std::integral_constant<int, 8>{});
     }
     CUDA_CHECK(cudaGetLastError());
 
     if (pb > 1) {
-        flash_attn_combine_results<fattn_r4d::D><<<dim3(ne01, ne02, ne03), fattn_r4d::D, pb*sizeof(float2), stream>>>(
+        // The prefill kernel returns zero for a query whose mask hides all keys.
+        auto combine = ne01 >= 9 ? flash_attn_combine_results<fattn_r4d::D, true> : flash_attn_combine_results<fattn_r4d::D>;
+        combine<<<dim3(ne01, ne02, ne03), fattn_r4d::D, pb*sizeof(float2), stream>>>(
             dst_tmp.ptr, dst_meta.ptr, (float *) dst->data, pb);
         CUDA_CHECK(cudaGetLastError());
     }

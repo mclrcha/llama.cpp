@@ -86,8 +86,8 @@ public:
 
     void set_gdn_flush_callback(std::function<void()> callback);
     bool get_gdn_rollback(llama_seq_id seq_id, int & rollback) const;
-    // Call after the backend commits state and synchronizes its stream.
-    bool commit_gdn_rollback(llama_seq_id seq_id, int expected_idx);
+    // With a backend, enqueue copies after its state commit and synchronize before using the memory elsewhere.
+    bool commit_gdn_rollback(llama_seq_id seq_id, int expected_idx, ggml_backend_t backend = nullptr);
 
     // computed before each graph build
     uint32_t n = 0;

@@ -28,9 +28,13 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // Token count of the last costly sub-microbatch divergence on this prefix.
+    int64_t branch_hint = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        branch_hint = -1;
     }
 
     int n_tokens() const {
@@ -42,6 +46,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            branch_hint,
         };
     }
 
@@ -51,6 +56,8 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    int64_t checkpoint_branch_position(int64_t n_prefix, int64_t n_past, int64_t n_prompt, int64_t n_ubatch);
 };
 
 struct server_prompt_data {

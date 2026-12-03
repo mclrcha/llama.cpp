@@ -10646,6 +10646,24 @@ struct test_flash_attn_ext_causal : public test_flash_attn_ext {
     }
 };
 
+// Every visible key gets the same weight. A constant V must survive the
+// weighted average even when a short suffix attends many thousands of keys.
+struct test_flash_attn_ext_uniform_attention : public test_flash_attn_ext_causal {
+    test_flash_attn_ext_uniform_attention()
+        : test_flash_attn_ext_causal(256, 256, 4, {6, 1}, 32768, 63, true, false, 0, 0,
+              GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_causal::vars() + ",uniform_attention=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_causal::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), 0.0f, 0.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), 1.0f, 1.0f);
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -12266,6 +12284,17 @@ static const ggml_type other_types[] = {
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static void add_qwen_kv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    if (!perf) {
+        cases.emplace_back(new test_flash_attn_ext_uniform_attention());
+        // A 64-column group boundary cuts through a head, and the last group is partial.
+        cases.emplace_back(new test_flash_attn_ext_causal(256, 256, 4, {6, 1}, 32768, 17, true, false, 0, 0,
+            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+    // Dense Qwen verification on RDNA4 reads four packed KV heads per cell.
+    // The padded-view cases below exercise a different row stride.
+    cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 5, true, false, 0, 0,
+        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+
     for (int nh : {2, 4}) {
         const int gqa = nh == 2 ? 8 : 6;
         for (int kv : {512, 8192, 32768, 131072}) {

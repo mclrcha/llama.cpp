@@ -1004,6 +1004,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFree(data));
         }
     }
+    if (mmq_ids_cache.data) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(mmq_ids_cache.data));
+    }
     for (void * data : mmdq_cache.data) {
         if (data) {
             ggml_cuda_set_device(device);

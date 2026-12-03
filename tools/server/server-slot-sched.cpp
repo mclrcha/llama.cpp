@@ -81,6 +81,26 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+int64_t server_prompt::checkpoint_branch_position(int64_t n_prefix, int64_t n_past, int64_t n_prompt, int64_t n_ubatch) {
+    // A shorter common prefix invalidates a hint learned on the discarded suffix.
+    if (branch_hint > n_prefix) {
+        branch_hint = -1;
+    }
+    const int64_t aligned = server_checkpoint_branch_position(n_prefix, n_past, n_prompt, n_ubatch);
+    if (aligned >= 0 || n_past < 0 || n_ubatch <= 0 || n_prefix >= n_prompt || n_prefix >= n_tokens()) {
+        return aligned;
+    }
+
+    // Splitting a microbatch and saving target + draft state has a cost. Require
+    // two divergences at the same token and at least half a microbatch of rework.
+    if (n_prefix - n_past < (n_ubatch + 1)/2) {
+        return -1;
+    }
+    const bool repeated = branch_hint == n_prefix;
+    branch_hint = n_prefix;
+    return repeated ? n_prefix : -1;
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -150,11 +170,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
-        },
+        /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),

@@ -6,6 +6,7 @@
 #include "test-util.h"
 
 #include "common.h"
+#include "sampling.h"
 
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
@@ -61,6 +62,76 @@ struct case_baseline : ctx_test {
         mr.baseline      = std::move(result);
         mr.have_baseline = true;
 
+        return case_result::pass();
+    }
+};
+
+struct case_logits_write : ctx_test {
+    const bool all;
+
+    explicit case_logits_write(bool all) : all(all) {}
+
+    const char * name() const override { return all ? "logits_all" : "logits_ith"; }
+
+    const char * description() const override {
+        return "logit edits survive later reads and are used by the common sampler";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        return !llama_model_has_decoder(mr.model) || llama_model_has_encoder(mr.model) ? "requires a decoder-only model" : "";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx = 128;
+        opts.n_batch = 64;
+        opts.n_ubatch = 32;
+        opts.n_seq_max = 1;
+        auto ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx, "failed to create context");
+
+        const auto * vocab = llama_model_get_vocab(mr.model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        int32_t n_suppress = 0;
+        const auto * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        common_params_sampling params;
+        params.top_k = 1;
+        params.temp = 0.0f;
+        params.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+        common_sampler_ptr smpl(common_sampler_init(mr.model, params));
+        CTX_REQUIRE(smpl, "failed to create sampler");
+
+        // Exercise a single ubatch, then a batch with lazy logits only in its final ubatch.
+        llama_pos pos = 0;
+        for (const int n_tokens : { 4, 40 }) {
+            common_batch batch(ctx.get());
+            for (int i = 0; i < n_tokens; ++i) {
+                batch.add(gen_token(n_vocab, 0, pos), pos, 0, true);
+                ++pos;
+            }
+            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+
+            float * logits = all ? llama_get_logits(ctx.get()) : llama_get_logits_ith(ctx.get(), -1);
+            CTX_REQUIRE(logits, "missing logits");
+            float * row = logits + (all ? size_t(n_tokens - 1)*n_vocab : 0);
+            llama_token target = LLAMA_TOKEN_NULL;
+            for (llama_token id = 0; id < n_vocab; ++id) {
+                if (n_suppress > 0 && std::find(suppress, suppress + n_suppress, id) != suppress + n_suppress) {
+                    continue;
+                }
+                if (target == LLAMA_TOKEN_NULL || row[id] < row[target]) {
+                    target = id;
+                }
+            }
+            CTX_REQUIRE(target != LLAMA_TOKEN_NULL, "no unsuppressed token");
+            std::fill(row, row + n_vocab, -1000.0f);
+            row[target] = 1000.0f;
+
+            CTX_REQUIRE(common_sampler_sample(smpl.get(), ctx.get(), -1) == target, "sampler ignored modified logits");
+            float * full = llama_get_logits(ctx.get());
+            CTX_REQUIRE(full && full[size_t(n_tokens - 1)*n_vocab + target] == 1000.0f, "full read overwrote modified logits");
+            CTX_REQUIRE(llama_get_logits_ith(ctx.get(), -1)[target] == 1000.0f, "row read overwrote modified logits");
+        }
         return case_result::pass();
     }
 };
@@ -848,6 +919,8 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
     cases.push_back(std::make_unique<case_baseline>());
+    cases.push_back(std::make_unique<case_logits_write>(false));
+    cases.push_back(std::make_unique<case_logits_write>(true));
     cases.push_back(std::make_unique<case_seq_rm_isolated>());
     cases.push_back(std::make_unique<case_state_load>());
     cases.push_back(std::make_unique<case_seq_cp>(false));

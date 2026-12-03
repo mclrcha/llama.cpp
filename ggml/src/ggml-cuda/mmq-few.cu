@@ -1543,6 +1543,10 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
+    // Four DFlash2 proposals plus the anchor: the R9700 MMVQ path is faster on these Qwen projections.
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && !ids && ncols <= 5 && (src0->ne[0] == 5120 || src0->ne[1] == 5120)) {
+        return false;
+    }
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row
     if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmq_prec_src1_supported(prec_requested)) {

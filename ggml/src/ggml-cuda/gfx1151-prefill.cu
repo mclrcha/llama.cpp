@@ -451,127 +451,6 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(const void * __restri
 
 }  // namespace
 
-namespace {
-// The router kernel is from the strix-halo fork of pwilkin/llama.cpp, as published
-// in guevae2/paoai-qwen38fn-rocm-engine at a5734c2f6af6 (MIT, The ggml authors).
-typedef short v16s __attribute__((ext_vector_type(16)));
-constexpr int MMB_NT = 256;
-
-// F32 x F32 -> F32 GEMM with F32-equivalent precision on WMMA: each operand is split into F16 hi + F16 lo at tile load and
-// the product is accumulated as hi*hi + hi*lo + lo*hi in F32 (lo*lo ~2^-22 relative, dropped). Used for the F32 MoE router.
-__device__ __forceinline__ void mmb_split2(float x, uint16_t & hi, uint16_t & lo) {
-    hi = __builtin_bit_cast(uint16_t, (_Float16) x);
-    lo = __builtin_bit_cast(uint16_t, (_Float16) (x - (float) __builtin_bit_cast(_Float16, hi)));
-}
-
-template <int BM, int BN, int WTM, int WTN>
-__global__ void __launch_bounds__(MMB_NT, 2) mmb_f32split_kernel(const float * __restrict__ W,
-                                                                 const float * __restrict__ X,
-                                                                 float * __restrict__ D,
-                                                                 const int M,
-                                                                 const int K,
-                                                                 const int T) {
-    constexpr int BKs = 32, LS = BKs + 8, WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
-    __shared__ __align__(16) uint16_t Ah[BM * LS], Al[BM * LS], Bh[BN * LS], Bl[BN * LS];
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave % WAVES_M, wn = wave / WAVES_M;
-    const int m0 = blockIdx.x * BM, t0 = blockIdx.y * BN;
-    v8f       acc[TM][TN];
-#    pragma unroll
-    for (int i = 0; i < TM; ++i)
-#    pragma unroll
-        for (int j = 0; j < TN; ++j)
-#    pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                acc[i][j][e] = 0.f;
-            }
-    constexpr int A_CH = BM * BKs / 4, B_CH = BN * BKs / 4;
-    for (int k0 = 0; k0 < K; k0 += BKs) {
-        for (int idx = tid; idx < A_CH; idx += MMB_NT) {
-            const int row = idx >> 3, c4 = (idx & 7) * 4;
-            const int m = m0 + row;
-            float4    v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (m < M) {
-                v = *(const float4 *) (W + (size_t) m * K + k0 + c4);
-            }
-            uint16_t h[4], l[4];
-            mmb_split2(v.x, h[0], l[0]);
-            mmb_split2(v.y, h[1], l[1]);
-            mmb_split2(v.z, h[2], l[2]);
-            mmb_split2(v.w, h[3], l[3]);
-            *(uint2 *) (Ah + row * LS + c4) =
-                make_uint2((uint32_t) h[0] | ((uint32_t) h[1] << 16), (uint32_t) h[2] | ((uint32_t) h[3] << 16));
-            *(uint2 *) (Al + row * LS + c4) =
-                make_uint2((uint32_t) l[0] | ((uint32_t) l[1] << 16), (uint32_t) l[2] | ((uint32_t) l[3] << 16));
-        }
-        for (int idx = tid; idx < B_CH; idx += MMB_NT) {
-            const int row = idx >> 3, c4 = (idx & 7) * 4;
-            const int t = t0 + row;
-            float4    v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (t < T) {
-                v = *(const float4 *) (X + (size_t) t * K + k0 + c4);
-            }
-            uint16_t h[4], l[4];
-            mmb_split2(v.x, h[0], l[0]);
-            mmb_split2(v.y, h[1], l[1]);
-            mmb_split2(v.z, h[2], l[2]);
-            mmb_split2(v.w, h[3], l[3]);
-            *(uint2 *) (Bh + row * LS + c4) =
-                make_uint2((uint32_t) h[0] | ((uint32_t) h[1] << 16), (uint32_t) h[2] | ((uint32_t) h[3] << 16));
-            *(uint2 *) (Bl + row * LS + c4) =
-                make_uint2((uint32_t) l[0] | ((uint32_t) l[1] << 16), (uint32_t) l[2] | ((uint32_t) l[3] << 16));
-        }
-        __syncthreads();
-        const int r = lane & 15;
-#    pragma unroll
-        for (int kk = 0; kk < BKs; kk += 16) {
-            v16s ah[TM], al[TM], bh[TN], bl[TN];
-#    pragma unroll
-            for (int i = 0; i < TM; ++i) {
-                const int off = (wm * WTM + i * 16 + r) * LS + kk;
-                ah[i]         = __builtin_bit_cast(v16s,
-                                           (uint4[2]) { *(const uint4 *) (Ah + off), *(const uint4 *) (Ah + off + 8) });
-                al[i]         = __builtin_bit_cast(v16s,
-                                           (uint4[2]) { *(const uint4 *) (Al + off), *(const uint4 *) (Al + off + 8) });
-            }
-#    pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                const int off = (wn * WTN + j * 16 + r) * LS + kk;
-                bh[j]         = __builtin_bit_cast(v16s,
-                                           (uint4[2]) { *(const uint4 *) (Bh + off), *(const uint4 *) (Bh + off + 8) });
-                bl[j]         = __builtin_bit_cast(v16s,
-                                           (uint4[2]) { *(const uint4 *) (Bl + off), *(const uint4 *) (Bl + off + 8) });
-            }
-#    pragma unroll
-            for (int i = 0; i < TM; ++i)
-#    pragma unroll
-                for (int j = 0; j < TN; ++j) {
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bh[j], ah[i], acc[i][j]);
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bl[j], ah[i], acc[i][j]);
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bh[j], al[i], acc[i][j]);
-                }
-        }
-        __syncthreads();
-    }
-    const int cm = lane & 15, cn = lane >> 4;
-#    pragma unroll
-    for (int i = 0; i < TM; ++i) {
-        const int m = m0 + wm * WTM + i * 16 + cm;
-        if (m >= M) {
-            continue;
-        }
-#    pragma unroll
-        for (int j = 0; j < TN; ++j)
-#    pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int t = t0 + wn * WTN + j * 16 + 2 * e + cn;
-                if (t < T) {
-                    D[(size_t) t * M + m] = acc[i][j][e];
-                }
-            }
-    }
-}
-}  // namespace
-
 // Each workgroup covers 16 output rows and 16 tokens of the 48-row projection.
 static __global__ void gfx1151_ssm_f32(const float * __restrict__ weights, const float * __restrict__ x,
                                           float * __restrict__ dst, int m, int k, int n) {
@@ -655,17 +534,30 @@ static __global__ void gfx1151_hc_inject_f32(const float * __restrict__ weights,
 }
 
 // Reconstruct MMQ's per-32 input quantization before the WMMA product.
-template <bool half_scale>
+template <bool half_scale, int values_per_lane>
 static __global__ void gfx1151_activation_q8(const float * input, half * output, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    // The checked K dimension is divisible by 64. No wave is partly active.
-    if (i >= n) return;
-    const float x = input[i];
-    const float amax = warp_reduce_max<32>(fabsf(x));
-    const float inv = amax ? 127.0f / amax : 0.0f;
-    const float scale = amax ? 1.0f / inv : 0.0f;
+    const int first = (blockIdx.x * blockDim.x + threadIdx.x) * values_per_lane;
+    if (first >= n) {
+        return;
+    }
+    float values[values_per_lane];
+    __builtin_memcpy(values, input + first, sizeof(values));
+    float amax = fabsf(values[0]);
+#pragma unroll
+    for (int j = 1; j < values_per_lane; ++j) {
+        amax = fmaxf(amax, fabsf(values[j]));
+    }
+    amax = warp_reduce_max<32 / values_per_lane>(amax);
+    // Smaller blocks round entirely to FP16 zero. Avoid overflowing the reciprocal before conversion.
+    const float inv = amax >= 0x1p-120f ? 127.0f / amax : 0.0f;
+    const float scale = inv != 0.0f ? 1.0f / inv : 0.0f;
     const float d = half_scale ? __half2float(__float2half(scale)) : scale;
-    output[i] = __float2half(roundf(x * inv) * d);
+    half result[values_per_lane];
+#pragma unroll
+    for (int j = 0; j < values_per_lane; ++j) {
+        result[j] = __float2half(roundf(values[j] * inv) * d);
+    }
+    __builtin_memcpy(output + first, result, sizeof(result));
 }
 
 bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
@@ -707,7 +599,9 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
     auto                                            stream = ctx.stream();
     ggml_cuda_pool_alloc<int32_t>                   input_rows(ctx.pool()), output_rows(ctx.pool());
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool());
-    constexpr int                                   expert_tile = 32;
+    const bool wide_expert = ids && w->type == GGML_TYPE_Q4_K && K == 2048 && M == 512 &&
+                             w->ne[2] == 256 && ids->ne[0] == 8 && x->ne[1] == 1 && T <= 1024;
+    const int expert_tile = wide_expert ? 64 : 32;
     // The small row dimension leaves too few workgroups to fill gfx1151 with 128-token tiles.
     const bool narrow_dense = !ids && w->type == GGML_TYPE_Q8_0 &&
                               ((T <= 1024 && ((K == 10240 && M == 320) || (K == 8192 && M == 260))) ||
@@ -750,13 +644,6 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
             CUDA_CHECK(cudaGetLastError());
             return true;
         }
-        if (w->type == GGML_TYPE_F32 && strstr(w->name, "ffn_gate_inp.weight")) {
-            const dim3 grid((M + 127) / 128, n_tiles);
-            mmb_f32split_kernel<128, 128, 32, 64><<<grid, MMB_NT, 0, stream>>>(
-                (const float *) w->data, (const float *) x->data, (float *) dst->data, M, K, T);
-            CUDA_CHECK(cudaGetLastError());
-            return true;
-        }
         if (w->type != GGML_TYPE_Q8_0) {
             return false;
         }
@@ -769,11 +656,12 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
     }();
     // An explicit F16 input requires at least F16 precision for the shared activation.
     if (use_q8_input && precision != GGML_PREC_F16 && (!dst2 || ggml_prec_get_src(dst2, 1) != GGML_PREC_F16)) {
-        const dim3 blocks((n + 255) / 256);
         if (w->type == GGML_TYPE_Q8_0) {
-            gfx1151_activation_q8<false><<<blocks, 256, 0, stream>>>((const float *) x->data, act.get(), n);
+            const dim3 blocks((n + 1023) / 1024);
+            gfx1151_activation_q8<false, 4><<<blocks, 256, 0, stream>>>((const float *) x->data, act.get(), n);
         } else {
-            gfx1151_activation_q8<true><<<blocks, 256, 0, stream>>>((const float *) x->data, act.get(), n);
+            const dim3 blocks((n + 255) / 256);
+            gfx1151_activation_q8<true, 1><<<blocks, 256, 0, stream>>>((const float *) x->data, act.get(), n);
         }
     } else {
         ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data, act.get(), n, stream);
@@ -789,11 +677,12 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
                     weight->data, act.get(), nullptr, T, nullptr, nullptr, (float *) out->data, M, K);
             }
         } else if (weight->type == GGML_TYPE_Q4_K) {
-            RoutedF16GEMMKernel<WeightType::kQ4_K, 128, expert_tile, 2>
-                <<<grid, 256, 0, stream>>>(weight->data, act.get(), tiles.get(), T, input_rows.get(), output_rows.get(),
-                                                 (float *) out->data, M, K);
+            auto kernel = wide_expert ? RoutedF16GEMMKernel<WeightType::kQ4_K, 128, 64, 2> :
+                                        RoutedF16GEMMKernel<WeightType::kQ4_K, 128, 32, 2>;
+            kernel<<<grid, 256, 0, stream>>>(weight->data, act.get(), tiles.get(), T, input_rows.get(),
+                                            output_rows.get(), (float *) out->data, M, K);
         } else {
-            RoutedF16GEMMKernel<WeightType::kQ5_1, 128, expert_tile, 2>
+            RoutedF16GEMMKernel<WeightType::kQ5_1, 128, 32, 2>
                 <<<grid, 256, 0, stream>>>(weight->data, act.get(), tiles.get(), T, input_rows.get(), output_rows.get(),
                                                  (float *) out->data, M, K);
         }

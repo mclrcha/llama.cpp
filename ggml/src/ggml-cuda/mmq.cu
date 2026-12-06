@@ -267,7 +267,9 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
-            if (gate && cc == GGML_CUDA_CC_BLACKWELL && ne02 == 256 && n_expert_used == 8 && ne12 >= 384) {
+            const bool qwen_down = ne00 == 512 && ne01 == 2048 &&
+                (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+            if ((gate || qwen_down) && cc == GGML_CUDA_CC_BLACKWELL && ne02 == 256 && n_expert_used == 8 && ne12 >= 384) {
                 // Skewed expert loads can reuse a weight tile across more than the mean number of tokens.
                 ncols_opt = std::max<int64_t>(ncols_opt, 32);
             }

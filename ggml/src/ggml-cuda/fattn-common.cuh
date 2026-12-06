@@ -1312,7 +1312,7 @@ void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, Kernel fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const Extra &... extra
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, int max_blocks_per_sm = 0, const Extra &... extra
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1519,8 +1519,9 @@ void launch_fattn(
     }
 
     const dim3 block_dim(warp_size, nwarps, 1);
-    int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    if (max_blocks_per_sm == 0) {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    }
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 

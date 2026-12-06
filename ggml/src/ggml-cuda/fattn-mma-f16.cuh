@@ -2405,7 +2405,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
                     });
                     launch_fattn<DV, ncols1, ncols2, half2, half2>(ctx, dst, kernel, nwarps, nbytes_shared_total, nbatch_fa,
-                        false, false, true, false, warp_size_host, true, maps);
+                        false, false, true, false, warp_size_host, true, 0, maps);
                     return;
                 }
             }

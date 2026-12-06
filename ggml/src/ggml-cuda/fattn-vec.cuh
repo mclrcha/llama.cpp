@@ -16,7 +16,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool sparse_mask = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const float2 * Q_ptr,
@@ -281,6 +281,19 @@ static __global__ void flash_attn_ext_vec(
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+
+        // Skip a group of 32 physical rows only if all queries mask the whole group.
+        if constexpr (sparse_mask) {
+            static_assert(nthreads_KQ == WARP_SIZE && nthreads_V == WARP_SIZE, "one KV row per warp operation");
+            bool visible = false;
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                visible |= __half2float(maskh[j*ne11 + tid]) != -INFINITY;
+            }
+            if (ggml_cuda_all(!visible)) {
+                continue;
+            }
+        }
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -573,6 +586,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
 
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
+    int split_occupancy = 0;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
     if constexpr (cols_per_block == 1 && !use_logit_softcap) {
         if (dst->src[5]) {
@@ -585,10 +599,26 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
         }
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (D == 256 && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0 && !use_logit_softcap) {
+        const ggml_tensor * mask = dst->src[3];
+        const int64_t n_kv = dst->src[1]->ne[1];
+        const int n_visible = ggml_get_op_params_i32(dst, 4);
+        if (cc == GGML_CUDA_CC_BLACKWELL && n_visible > 0 && n_kv >= 8LL*n_visible &&
+                mask && mask->ne[0] == n_kv && mask->nb[1] == size_t(n_kv)*sizeof(half) &&
+                ggml_get_op_params_f32(dst, 1) == 0.0f &&
+                !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[0]->ne[1] == cols_per_block) {
+            // The original split count fixes the floating-point reduction order.
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&split_occupancy, fattn_kernel, nthreads, 0));
+            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, false, false, false, true>;
+        }
+    }
+#endif
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
-    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D,
+            need_f16_K, need_f16_V, false, false, WARP_SIZE, false, split_occupancy);
 }
 
 template <int D, ggml_type type_K, ggml_type type_V>

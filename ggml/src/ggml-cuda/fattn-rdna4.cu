@@ -863,7 +863,7 @@ constexpr int smem(const int nwd) { return K_BYTES + VT_BYTES + nwd*256*4; }
 }
 
 
-template <int NWD, bool group_v_loads = false, bool split_queries = false>
+template <int NWD, bool group_v_loads = false, bool split_queries = false, bool sparse_tiles = false>
 __launch_bounds__(NWD*WARP_SIZE, 1)
 static __global__ void fattn_rdna4_dec_q8(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
@@ -1138,11 +1138,37 @@ static __global__ void fattn_rdna4_dec_q8(
     const int s0 = int(int64_t(part    )*nsteps/np);
     const int s1 = int(int64_t(part + 1)*nsteps/np);
     stage st;
-    if (s0 < s1) {
-        load_tile(st, s0*BC);
-    }
-    for (int is = s0; is < s1; ++is) {
-        step(st, is*BC, is + 1 < s1);
+    if constexpr (sparse_tiles) {
+        // A wave tests eight 32-row tiles at a time, four lanes per tile.
+        // Every wave sees the same query masks and reaches the block barriers together.
+        constexpr int tiles_per_wave = WARP_SIZE/4;
+        for (int first = s0; first < s1; first += tiles_per_wave) {
+            const int tile = first + lane/4;
+            uint32_t live = 0;
+            if (tile < s1) {
+                for (int t = 0; t < ne01; ++t) {
+                    const char * row = mask + seq*nb33 + int64_t(t)*nb31;
+                    const uint4 v = ((const uint4 *) row)[tile*4 + lane%4];
+                    constexpr uint32_t drop = 0xfc00fc00u; // two fp16 negative infinities
+                    live |= (v.x ^ drop) | (v.y ^ drop) | (v.z ^ drop) | (v.w ^ drop);
+                }
+            }
+            uint32_t lanes = __builtin_amdgcn_ballot_w32(live != 0);
+            while (lanes) {
+                const int next_tile = __builtin_ctz(lanes)/4;
+                const int kv0 = (first + next_tile)*BC;
+                load_tile(st, kv0);
+                step(st, kv0, false);
+                lanes &= ~(0xfu << (4*next_tile));
+            }
+        }
+    } else {
+        if (s0 < s1) {
+            load_tile(st, s0*BC);
+        }
+        for (int is = s0; is < s1; ++is) {
+            step(st, is*BC, is + 1 < s1);
+        }
     }
 
     if (!j_ok) {
@@ -1301,6 +1327,11 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
             }
         }
         if constexpr (NWD == fattn_r4d::NW) {
+            const int max_visible = ggml_get_op_params_i32(dst, 4);
+            if (ne01 <= 4 && ne02 == 16 && gqa == 8 && K->ne[1] >= 32768 &&
+                    max_visible > 0 && max_visible <= K->ne[1]/8) {
+                kernel = fattn_rdna4_dec_q8<NWD, false, false, true>;
+            }
             const size_t head_bytes = ggml_row_size(K->type, fattn_r4d::D);
             if (ne01 == 5 && gqa == 6 && K->ne[2] == 4 && K->ne[1] >= 131072 &&
                     K->nb[2] == head_bytes && V->nb[2] == head_bytes &&

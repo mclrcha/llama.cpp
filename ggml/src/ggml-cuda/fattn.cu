@@ -858,6 +858,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
+        // Qwen4 verifies multiple draft positions against a shared quantized KV cache.
+        const int qsa_limit = ggml_get_op_params_i32(dst, 4);
+        if (Q->ne[1] >= 3 && Q->ne[1] <= 4 && Q->ne[2] == 16 && K->ne[2] == 2 &&
+                n_kv >= 512 && qsa_limit > 0 &&
+                ggml_cuda_flash_attn_ext_rdna4_dec_supported(device, dst)) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
         if (GGML_CUDA_CC_IS_RDNA4(cc) && Q->ne[0] == 256 &&
                 ggml_cuda_flash_attn_ext_rdna4_dec_supported(device, dst, /*suffix_only=*/true)) {
             return BEST_FATTN_KERNEL_TILE;

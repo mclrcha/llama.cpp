@@ -267,6 +267,10 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            if (gate && cc == GGML_CUDA_CC_BLACKWELL && ne02 == 256 && n_expert_used == 8 && ne12 >= 384) {
+                // Skewed expert loads can reuse a weight tile across more than the mean number of tokens.
+                ncols_opt = std::max<int64_t>(ncols_opt, 32);
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);

@@ -975,6 +975,33 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The regular two-column kernel divides each dot product between four warps.
+// A 256-wide Q8_0 row fills only the first warp; pack independent rows into the block.
+static __global__ void mmvq_q8_0_two_cols_256(const block_q8_0 * weights, const block_q8_1 * src, float * dst,
+                                              int weight_stride, int src_stride, int dst_stride) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int lane = threadIdx.x;
+    const int block = lane / (QI8_0 / VDR_Q8_0_Q8_1_MMVQ);
+    const int iqs = VDR_Q8_0_Q8_1_MMVQ * (lane % (QI8_0 / VDR_Q8_0_Q8_1_MMVQ));
+    ggml_cuda_pdl_sync();
+    float sums[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        sums[j] = vec_dot_q8_0_q8_1(weights, src + j*src_stride + block, row*weight_stride + block, iqs);
+    }
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        // Match the generic accumulation into a zero-initialized float.
+        const float total = warp_reduce_sum<32>(sums[j] + 0.0f);
+        if (lane == 0) {
+            dst[j*dst_stride + row] = total;
+        }
+    }
+}
+#endif
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -1310,6 +1337,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (cc == GGML_CUDA_CC_BLACKWELL && ncols_dst == 2 && ncols_x == 256 && nrows_x == 8192 &&
+                !has_ids && nchannels_dst == 1 && nsamples_dst == 1 && !fusion.gate && !fusion.x_bias &&
+                !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up) {
+            constexpr int rows = 4;
+            const ggml_cuda_kernel_launch_params lp(dim3(nrows_x / rows), dim3(32, rows), 0, stream);
+            ggml_cuda_kernel_launch(mmvq_q8_0_two_cols_256, lp, (const block_q8_0 *) vx,
+                    (const block_q8_1 *) vy, dst, stride_row_x, stride_col_y, stride_col_dst);
+            return;
+        }
+    }
+#endif
     switch (ncols_dst) {
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below

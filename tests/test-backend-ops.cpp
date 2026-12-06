@@ -5508,16 +5508,17 @@ struct test_ssm_conv : public test_case {
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
     const bool non_cont;
+    const bool padded_weights;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, ne_b, non_cont);
+        return VARS_TO_STR5(type, ne_a, ne_b, non_cont, padded_weights);
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1},
-            bool non_cont = false)
-        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont) {}
+            bool non_cont = false, bool padded_weights = false)
+        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont), padded_weights(padded_weights) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -5527,7 +5528,13 @@ struct test_ssm_conv : public test_case {
         } else {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         }
-        ggml_tensor * b   = ggml_new_tensor(ctx, type, 4, ne_b.data());
+        ggml_tensor * b;
+        if (padded_weights) {
+            ggml_tensor * full = ggml_new_tensor_2d(ctx, type, ne_b[0] + 3, ne_b[1]);
+            b = ggml_view_2d(ctx, full, ne_b[0], ne_b[1], full->nb[1], 0);
+        } else {
+            b = ggml_new_tensor(ctx, type, 4, ne_b.data());
+        }
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
     }
@@ -13672,6 +13679,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
+    }
+
+    for (int64_t n_t : {33, 65}) {
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + n_t, 128, 2, 1}, {4, 128, 1, 1}, false, true));
     }
 
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally

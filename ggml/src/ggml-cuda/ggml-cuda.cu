@@ -4586,8 +4586,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
+            const ggml_tensor * x = op->src[0];
+            const ggml_tensor * weights = op->src[1];
+            switch (weights->ne[0]) {
+                case 2: case 3: case 4: case 5: case 7: case 9: case 15:
+                    return x->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 &&
+                        x->nb[0] == sizeof(float) && weights->nb[0] == sizeof(float) &&
+                        x->nb[1] == x->ne[0] * sizeof(float) && x->ne[1] % 128 == 0;
+                default:
+                    return false;
+            }
         }
         case GGML_OP_CONT:
             return true;

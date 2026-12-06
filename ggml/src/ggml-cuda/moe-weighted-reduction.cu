@@ -1,25 +1,24 @@
 #include "moe-weighted-reduction.cuh"
 
 #ifdef GGML_USE_HIP
-constexpr int gfx1151_moe_width = 2560;
-constexpr int gfx1151_moe_experts = 10;
 constexpr int gfx1151_moe_threads = 128;
 
 // A wave reads four consecutive components per lane from the same expert row.
 // Round expert zero's product first, as in the scalar accumulation.
-static __global__ void gfx1151_moe_sum10(const float4 * __restrict__ experts,
-                                         const float  * __restrict__ weights,
-                                         float4       * __restrict__ dst) {
-    constexpr int row_size = gfx1151_moe_width / 4;
+template <int width, int n_experts>
+static __global__ void gfx1151_moe_sum(const float4 * __restrict__ experts,
+                                       const float  * __restrict__ weights,
+                                       float4       * __restrict__ dst) {
+    constexpr int row_size = width / 4;
     static_assert(row_size % gfx1151_moe_threads == 0);
     const int col = blockIdx.x * gfx1151_moe_threads + threadIdx.x;
-    const size_t row = size_t(blockIdx.y) * gfx1151_moe_experts;
+    const size_t row = size_t(blockIdx.y) * n_experts;
     const float4 first = experts[row * row_size + col];
     const float weight = weights[row];
     float4 sum = make_float4(__fmul_rn(first.x, weight), __fmul_rn(first.y, weight),
                              __fmul_rn(first.z, weight), __fmul_rn(first.w, weight));
 #pragma unroll
-    for (int expert = 1; expert < gfx1151_moe_experts; ++expert) {
+    for (int expert = 1; expert < n_experts; ++expert) {
         const float4 value = experts[(row + expert) * row_size + col];
         const float w = weights[row + expert];
         sum.x = __fmaf_rn(value.x, w, sum.x);
@@ -90,12 +89,17 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
 
 #ifdef GGML_USE_HIP
     if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151 && !expert_scale &&
-            n_embd == gfx1151_moe_width && n_expert_used == gfx1151_moe_experts && n_tokens >= 256 &&
+            ((n_embd == 2560 && n_expert_used == 10) || (n_embd == 2048 && n_expert_used == 8)) && n_tokens >= 256 &&
             n_tokens <= 65535 && ((uintptr_t(experts->data) | uintptr_t(dst->data)) & 15) == 0) {
-        const dim3 blocks(gfx1151_moe_width / (4 * gfx1151_moe_threads), n_tokens);
-        gfx1151_moe_sum10<<<blocks, gfx1151_moe_threads, 0, stream>>>(
-            static_cast<const float4 *>(experts->data), static_cast<const float *>(weights->data),
-            static_cast<float4 *>(dst->data));
+        const dim3 blocks(n_embd / (4 * gfx1151_moe_threads), n_tokens);
+        const auto * x = static_cast<const float4 *>(experts->data);
+        const auto * w = static_cast<const float *>(weights->data);
+        auto * out = static_cast<float4 *>(dst->data);
+        if (n_expert_used == 8) {
+            gfx1151_moe_sum<2048, 8><<<blocks, gfx1151_moe_threads, 0, stream>>>(x, w, out);
+        } else {
+            gfx1151_moe_sum<2560, 10><<<blocks, gfx1151_moe_threads, 0, stream>>>(x, w, out);
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }

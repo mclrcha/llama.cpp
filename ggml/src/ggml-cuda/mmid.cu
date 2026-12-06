@@ -68,6 +68,25 @@ static __device__ __forceinline__ void dump_store(
 
 constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
 
+static __device__ void write_expert_tiles(ggml_cuda_mm_id_tile_spec * tile_spec, int expert,
+        int nex_prev, int n_dumped, int total_slots, uint3 tile_width) {
+    int col_low  = nex_prev;
+    int col_high = nex_prev + min(int(tile_width.z), n_dumped);
+
+    // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
+    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
+            = {expert, col_low, col_high, /*padding =*/ 0};
+
+        col_low  = col_high;
+        col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
+    }
+
+    // Finally, at most one extra tile_spec between the seams per expert.
+    tile_spec[fastdiv(total_slots + tile_width.z - 1, tile_width) + expert]
+        = {expert, col_low, col_high, /*padding =*/ 0};
+}
+
 // Helper function for mul_mat_id, converts ids to a more convenient format.
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
@@ -219,22 +238,79 @@ static __global__ void mm_ids_helper(
         return;
     }
 
-    int col_low  = nex_prev;
-    int col_high = nex_prev + min(int(tile_width.z), n_dumped);
-
-    // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
-    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
-            = {expert, col_low, col_high, /*padding =*/ 0};
-
-        col_low  = col_high;
-        col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
-    }
-
-    // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
-        = {expert, col_low, col_high, /*padding =*/ 0};
+    write_expert_tiles(tile_spec, expert, nex_prev, n_dumped, n_tokens*n_expert_used, tile_width);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+constexpr int mm_ids_warps = 8;
+
+// Each warp owns consecutive slots, so prefixing its hit count preserves the input order.
+static __global__ void mm_ids_cached(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
+        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int n_tokens, int nchannels_y,
+        uint3 tile_width, int si1, int sis1, bool write_inverse) {
+    constexpr int lanes = 32;
+    constexpr int n_used = 8;
+    const int expert = blockIdx.x;
+    const int warp = threadIdx.x / lanes;
+    const int lane = threadIdx.x % lanes;
+    const int slots = n_tokens * n_used;
+    const int groups = (slots + lanes - 1) / lanes;
+    const int begin = groups * warp / mm_ids_warps;
+    const int end = groups * (warp + 1) / mm_ids_warps;
+    extern __shared__ unsigned matches[];
+    __shared__ int lower[mm_ids_warps], counts[mm_ids_warps], offsets[mm_ids_warps];
+
+    int lower_count = 0;
+    int match_count = 0;
+    for (int group = begin; group < end; ++group) {
+        const int slot = lanes * group + lane;
+        const int id = slot < slots ? ids[(slot / n_used) * si1 + slot % n_used] : INT_MAX;
+        lower_count += id < expert;
+        const unsigned mask = __ballot_sync(0xffffffffu, id == expert);
+        match_count += __popc(mask);
+        if (lane == 0) {
+            matches[group] = mask;
+        }
+    }
+    const int warp_lower = warp_reduce_sum<lanes>(lower_count);
+    if (lane == 0) {
+        lower[warp] = warp_lower;
+        counts[warp] = match_count;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int base = 0;
+        for (int w = 0; w < mm_ids_warps; ++w) {
+            base += lower[w];
+        }
+        int count = 0;
+        for (int w = 0; w < mm_ids_warps; ++w) {
+            offsets[w] = base + count;
+            count += counts[w];
+        }
+        write_expert_tiles(tile_spec, expert, base, count, slots, tile_width);
+    }
+    __syncthreads();
+
+    int offset = offsets[warp];
+    const unsigned bit = 1u << lane;
+    for (int group = begin; group < end; ++group) {
+        const unsigned mask = matches[group];
+        if (mask & bit) {
+            const int slot = lanes * group + lane;
+            const int row = offset + __popc(mask & (bit - 1));
+            ids_dst[row] = slot;
+            if (write_inverse) {
+                ids_src1[slot] = row;
+            } else {
+                ids_src1[row] = (slot / n_used) * sis1 + (slot % n_used) % nchannels_y;
+            }
+        }
+        offset += __popc(mask);
+    }
+}
+#endif
 
 template <int n_expert_used_template>
 static void launch_mm_ids_helper(
@@ -267,6 +343,15 @@ void ggml_cuda_launch_mm_ids_helper(
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (n_expert_used == 8 && n_experts == 256 && n_tokens >= 128 && n_tokens <= 2048 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL) {
+        const size_t mask_bytes = ((n_tokens * n_expert_used + 31) / 32) * sizeof(unsigned);
+        mm_ids_cached<<<n_experts, mm_ids_warps * 32, mask_bytes, stream>>>(
+            ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, init_fastdiv_values(tile_width), si1, sis1, write_inverse);
+        return;
+    }
+#endif
     switch (n_expert_used) {
         case  2:
             launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec,

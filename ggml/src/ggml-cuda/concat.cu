@@ -251,6 +251,19 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// Recurrent verification appends one or two strided rows to a short history.
+// Tile the wide channel dimension so that a handful of rows can occupy more than a handful of SMs.
+static __global__ void concat_wide_rows(const uint4 * x, const uint4 * y, uint4 * dst,
+                                        int width, int rows_x, size_t stride_x, size_t stride_y) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (col < width) {
+        const uint4 * src = row < rows_x ? x + row * stride_x : y + (row - rows_x) * stride_y;
+        dst[row * width + col] = src[col];
+    }
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
@@ -264,6 +277,20 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
+        if (dim == 1 && sizeof(T) == 4 && dst->ne[0] >= 2048 && dst->ne[0] <= 16384 &&
+                dst->ne[0] % 4 == 0 && dst->ne[1] <= 8 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+                src0->nb[0] == sizeof(T) && src1->nb[0] == sizeof(T) && ggml_is_contiguous(dst) &&
+                (src0->nb[1] | src1->nb[1] | uintptr_t(src0->data) | uintptr_t(src1->data) |
+                 uintptr_t(dst->data)) % alignof(uint4) == 0 &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL) {
+            constexpr int threads = 128;
+            const int width = dst->ne[0] / 4;
+            const dim3 grid((width + threads - 1) / threads, dst->ne[1]);
+            const ggml_cuda_kernel_launch_params lp(grid, threads, 0, stream);
+            ggml_cuda_kernel_launch(concat_wide_rows, lp, (const uint4 *) src0->data, (const uint4 *) src1->data,
+                    (uint4 *) dst->data, width, int(src0->ne[1]), src0->nb[1] / sizeof(uint4), src1->nb[1] / sizeof(uint4));
+            return;
+        }
         const int64_t total_elems = ggml_nelements(dst);
         const bool use_flat = dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2
             && total_elems > 0

@@ -2932,21 +2932,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cuda_op_gated_linear_attn(ctx, dst);
             break;
-#ifdef GGML_USE_HIP
-        case GGML_OP_CUSTOM: {
-            if (!ggml_is_dflash2_conv(dst)) {
-                return false;
-            }
-            const ggml_tensor * x = dst->src[0];
-            const ggml_tensor * base = dst->src[1];
-            const ggml_tensor * dynamic = dst->src[2];
-            const dim3 grid((dst->ne[0] + 255) / 256, dst->ne[1]);
-            dflash2_conv_f32<<<grid, 256, 0, ctx.stream()>>>(
-                    (const float *) x->data, (const float *) base->data, (const float *) dynamic->data, (float *) dst->data,
-                    x->ne[0], x->ne[1], dynamic->ne[0], base->ne[1], dynamic->nb[2] / sizeof(float));
-            break;
-        }
-#endif
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
@@ -2987,6 +2972,18 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
         case GGML_OP_CUSTOM:
+#ifdef GGML_USE_HIP
+            if (ggml_is_dflash2_conv(dst)) {
+                const ggml_tensor * x = dst->src[0];
+                const ggml_tensor * base = dst->src[1];
+                const ggml_tensor * dynamic = dst->src[2];
+                const dim3 grid((dst->ne[0] + 255) / 256, dst->ne[1]);
+                dflash2_conv_f32<<<grid, 256, 0, ctx.stream()>>>(
+                        (const float *) x->data, (const float *) base->data, (const float *) dynamic->data, (float *) dst->data,
+                        x->ne[0], x->ne[1], dynamic->ne[0], base->ne[1], dynamic->nb[2] / sizeof(float));
+                break;
+            }
+#endif
             if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
             }
@@ -4706,11 +4703,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
             return true;
-#ifdef GGML_USE_HIP
-        case GGML_OP_CUSTOM:
-            return ggml_is_dflash2_conv(op) && op->ne[1] <= 65535 && ggml_nelements(op) <= INT_MAX &&
-                ggml_nelements(op->src[1]) <= INT_MAX && ggml_nbytes(op->src[2]) / sizeof(float) <= INT_MAX;
-#endif
         case GGML_OP_GATED_DELTA_NET:
             return ggml_are_same_stride(op->src[0], op->src[1]);
         case GGML_OP_DSV4_HC_COMB:
@@ -4739,6 +4731,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_CUSTOM:
+#ifdef GGML_USE_HIP
+            if (ggml_is_dflash2_conv(op)) {
+                return op->ne[1] <= 65535 && ggml_nelements(op) <= INT_MAX &&
+                    ggml_nelements(op->src[1]) <= INT_MAX && ggml_nbytes(op->src[2]) / sizeof(float) <= INT_MAX;
+            }
+#endif
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)

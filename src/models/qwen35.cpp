@@ -697,8 +697,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
+        cur = build_lora_mm(head_w, cur);
+    } else {
+        cur = build_draft_lm_head(head_w, cur, head_w == model.output ? model.output_draft : nullptr);
     }
-    cur = build_draft_lm_head(head_w, cur, head_w == model.output ? model.output_draft : nullptr);
     cb(cur, "result_output", -1);
 
     if (model.d2t) {

@@ -3,6 +3,18 @@
 #define MAX_GRIDDIM_Y 65535
 #define MAX_GRIDDIM_Z 65535
 
+// One thread copies a complete four-tap window. Consecutive threads write adjacent windows.
+static __global__ void im2col_1d_f32_k4(const float * x, float4 * dst, const uint3 width,
+                                        const uint32_t n_windows, const int64_t row_stride, const int64_t dilation) {
+    const uint32_t window = blockIdx.x * blockDim.x + threadIdx.x;
+    if (window >= n_windows) {
+        return;
+    }
+    const uint2 pos = fast_div_modulo(window, width);
+    const float * src = x + pos.x * row_stride + pos.y;
+    dst[window] = make_float4(src[0], src[dilation], src[2*dilation], src[3*dilation]);
+}
+
 template <typename T>
 static  __global__ void im2col_kernel(
         const float * x, T * dst,
@@ -110,6 +122,16 @@ void ggml_cuda_op_im2col(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t IC_IH_IW = src1->nb[is_2D ? 2 : 1] / 4; // nb is byte offset, src is type float32
     const int64_t N        = src1->ne[is_2D ? 3 : 2];
     const int64_t IH_IW    = src1->nb[is_2D ? 3 : 2] / 4; // nb is byte offset, src is type float32
+
+    if (!is_2D && IC == 1 && KW == 4 && dst->type == GGML_TYPE_F32 && s0 == 1 && p0 == 0 && p1 == 0 &&
+        d0 >= 0 && IW >= OW && d0 <= (IW - OW)/3 && OW > 0 && N > 0 && N <= INT32_MAX/OW &&
+        src1->nb[0] == sizeof(float) && uintptr_t(dst_d) % alignof(float4) == 0) {
+        constexpr unsigned int threads = 128;
+        const uint32_t n_windows = OW * N;
+        im2col_1d_f32_k4<<<(n_windows + threads - 1)/threads, threads, 0, stream>>>(
+            src1_d, (float4 *) dst_d, init_fastdiv_values(OW), n_windows, IH_IW, d0);
+        return;
+    }
 
     if(dst->type == GGML_TYPE_F16) {
         im2col_cuda_f16(src1_d, (half *) dst_d, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1, stream);

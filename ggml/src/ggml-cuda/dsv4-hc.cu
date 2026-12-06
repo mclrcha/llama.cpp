@@ -146,7 +146,7 @@ static __global__ void dsv4_hc_pre_f32(
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
-template <bool has_comb, bool gated>
+template <bool has_comb, bool gated, bool qwen4_shape = false>
 static __global__ void dsv4_hc_post_f32(
         const float * x,
         const float * residual,
@@ -173,6 +173,10 @@ static __global__ void dsv4_hc_post_f32(
         float gate_scale_out) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if constexpr (qwen4_shape) {
+        n_embd = 2048;
+        hc = DSV4_HC;
+    }
     const int64_t nr = n_embd * hc * n_tokens;
 
     if (ir >= nr) {
@@ -320,6 +324,9 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     auto kernel = comb ? (gated ? dsv4_hc_post_f32<true,  true> : dsv4_hc_post_f32<true,  false>)
                        : (gated ? dsv4_hc_post_f32<false, true> : dsv4_hc_post_f32<false, false>);
+    if (!comb && n_embd == 2048 && hc == DSV4_HC && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL) {
+        kernel = gated ? dsv4_hc_post_f32<false, true, true> : dsv4_hc_post_f32<false, false, true>;
+    }
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x->data, (const float *) residual->data,
             (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,

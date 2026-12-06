@@ -710,7 +710,7 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
     constexpr int                                   expert_tile = 32;
     // The small row dimension leaves too few workgroups to fill gfx1151 with 128-token tiles.
     const bool narrow_dense = !ids && w->type == GGML_TYPE_Q8_0 &&
-                              ((K == 10240 && M == 320 && T <= 1024) ||
+                              ((T <= 1024 && ((K == 10240 && M == 320) || (K == 8192 && M == 260))) ||
                                (K == 2560 && (M == 512 || M == 640) && T <= 512));
     int n_tiles;
     if (ids) {

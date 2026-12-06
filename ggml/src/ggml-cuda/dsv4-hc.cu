@@ -247,8 +247,9 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
 #ifdef GGML_USE_HIP
 // Each lane mixes four neighboring embedding values, in stream order.
+template <int width>
 static __global__ void hc_mix_four(const float4 * x, const float4 * gate, float4 * dst, float scale) {
-    constexpr int vectors_per_row = 2560 / 4;
+    constexpr int vectors_per_row = width / 4;
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     if (first >= vectors_per_row) {
         return;
@@ -289,13 +290,17 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
 #ifdef GGML_USE_HIP
-    if (gated && hc == 4 && n_embd == 2560 && (n_tokens <= 4 || n_tokens >= 32) && n_tokens <= 1024 &&
+    const bool mix_four = (n_embd == 2048 && n_tokens <= 4) ||
+                          (n_embd == 2560 && (n_tokens <= 4 || n_tokens >= 32) && n_tokens <= 1024);
+    if (gated && hc == 4 && mix_four &&
             ggml_is_contiguous(x) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst) &&
             ggml_cuda_is_aligned(x, 16) && ggml_cuda_is_aligned(weights, 16) && ggml_cuda_is_aligned(dst, 16) &&
             ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151) {
         const int threads = n_tokens <= 4 ? 64 : 128;
-        const dim3 grid((640 + threads - 1) / threads, n_tokens);
-        hc_mix_four<<<grid, threads, 0, ctx.stream()>>>(static_cast<const float4 *>(x->data),
+        const dim3 grid((n_embd / 4 + threads - 1) / threads, n_tokens);
+        auto kernel = n_embd == 2048 ? hc_mix_four<2048> : hc_mix_four<2560>;
+        const ggml_cuda_kernel_launch_params launch(grid, dim3(threads, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(kernel, launch, static_cast<const float4 *>(x->data),
                 static_cast<const float4 *>(weights->data), static_cast<float4 *>(dst->data), scale);
         return;
     }
@@ -335,7 +340,7 @@ static __global__ void hc_post_norm_four(const float4 * x, const float4 * residu
         const float p = gate_out * (1.0f / (1.0f + expf(-(gate_in * gate[token*gate_s1 + stream*gate_s0]))));
         const float4 a = x[token*nv + lane];
         const float4 b = residual[row*nv + lane];
-        v = make_float4(a.x*p + b.x, a.y*p + b.y, a.z*p + b.z, a.w*p + b.w);
+        v = make_float4(a.x * p + b.x, a.y * p + b.y, a.z * p + b.z, a.w * p + b.w);
         combined[row*nv + lane] = v;
         ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
     }

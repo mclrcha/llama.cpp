@@ -2612,13 +2612,6 @@ static __global__ void causal_mask_rows(const int32_t * first, uint16_t * mask, 
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
-        case GGML_OP_CUSTOM:
-            if (!ggml_cuda_is_causal_mask_first_query(dst)) {
-                return false;
-            }
-            causal_mask_rows<<<dim3((dst->ne[0] + 255)/256, dst->ne[1]), 256, 0, ctx.stream()>>>(
-                    static_cast<const int32_t *>(dst->src[0]->data), static_cast<uint16_t *>(dst->data), dst->ne[0]);
-            break;
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
             break;
@@ -2977,7 +2970,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
         case GGML_OP_CUSTOM:
-            if (!ggml_cuda_op_internal(ctx, dst)) {
+            if (ggml_cuda_is_causal_mask_first_query(dst)) {
+                causal_mask_rows<<<dim3((dst->ne[0] + 255)/256, dst->ne[1]), 256, 0, ctx.stream()>>>(
+                        static_cast<const int32_t *>(dst->src[0]->data), static_cast<uint16_t *>(dst->data), dst->ne[0]);
+            } else if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
             }
             break;
@@ -4205,8 +4201,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     }
 
     switch (op->op) {
-        case GGML_OP_CUSTOM:
-            return ggml_cuda_is_causal_mask_first_query(op) && op->ne[1] <= 65535;
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:
@@ -4715,7 +4709,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_CUSTOM:
-            return ggml_cuda_internal_op_supported(op);
+            return (ggml_cuda_is_causal_mask_first_query(op) && op->ne[1] <= 65535) ||
+                   ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
             return false;

@@ -974,7 +974,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
         // A CTA has two threads per row here. Request both sectors of the next native weight block.
         if constexpr (type == GGML_TYPE_Q5_K && J == 128 && !fallback && nwarps*warp_size == 2*I) {
             const int next = kb0 + blocks_per_iter;
@@ -1325,7 +1325,13 @@ static constexpr __device__ int mul_mat_q_stream_k_fixup_nthreads() {
     // GCN wave64 needs the full MMQ thread count to keep the same nthreads/64 wavefronts.
     return ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
 #else
-    return ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / 2;
+    constexpr int threads = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
+    if constexpr (J % (threads / 32) == 0) {
+        return threads;
+    }
+#endif
+    return threads / 2;
 #endif // GCN
 }
 
@@ -1593,7 +1599,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
 
     // GCN wave64 already halves the warp count relative to NVIDIA warp32, so halving nwarps again would halve fixup parallelism.
-    const int nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ? nwarps : nwarps/2;
+    // Match the compiled kernel, including when a compatible image is selected on newer hardware.
+    const bool full_fixup = GGML_CUDA_CC_IS_GCN(cc) || (GGML_CUDA_CC_IS_NVIDIA(cc) &&
+        ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_BLACKWELL && J % nwarps == 0);
+    const int nwarps_fixup = full_fixup ? nwarps : nwarps/2;
     const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
 
     mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>

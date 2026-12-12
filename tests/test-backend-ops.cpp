@@ -14669,8 +14669,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // gfx1151 Q8 verification tiles, including the final partial row tile.
-    for (int n : {1, 2, 3, 4}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+    for (int m : {259, 260}) {
+        for (int n : {1, 2, 3, 4}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 8192, {1, 1}, {1, 1}));
+        }
     }
 
 #if 0

@@ -2425,7 +2425,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                const int max_proposals = draft_vocab && vocab_by_seq[seq_id].full ? std::min(params.n_max, 2) : params.n_max;
+                const int max_proposals = draft_vocab && vocab_by_seq[seq_id].full
+                    ? std::min(params.n_max, std::max(params.n_min, 2)) : params.n_max;
                 if (max_proposals <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -2483,6 +2484,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        // An accepted proposal breaks the run of out-of-prefix target tokens between rounds.
+        if (draft_vocab && n_accepted > 0) {
+            vocab_by_seq[seq_id].outside_run = 0;
         }
 
         const int32_t n_rows = (int32_t) rows_by_seq[seq_id].size();

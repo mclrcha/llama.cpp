@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <new>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -704,7 +705,6 @@ struct common_params {
 
     // UI configs
     bool ui = true;
-    bool ui_agent = false; // agent mode in Llama Chat, no server tools and no MCP proxy
     bool ui_mcp_proxy = false;
     bool ui_mcp_proxy_allow_private_urls = false; // allow the MCP CORS proxy to reach local or private addresses
     std::string ui_config_json;
@@ -730,6 +730,7 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 
     bool log_json = false;
 
@@ -1005,6 +1006,7 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
+    COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
@@ -1018,6 +1020,7 @@ struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
+    bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);

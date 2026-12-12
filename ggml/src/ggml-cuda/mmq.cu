@@ -442,7 +442,8 @@ void ggml_cuda_mul_mat_q(
         const char * value = getenv("GGML_HIP_MMQ_IDS_CACHE");
         return !value || std::atoi(value) != 0;
     }();
-    if (ids_cache_enabled && dedup_bcast && !use_native_fp4 && ctx.mmvq_cache.enabled && ctx.curr_stream_no == 0) {
+    const bool nonnegative_ids = ggml_cuda_mm_ids_nonnegative(ids);
+    if (nonnegative_ids && ids_cache_enabled && dedup_bcast && !use_native_fp4 && ctx.mmvq_cache.enabled && ctx.curr_stream_no == 0) {
         const int64_t key[8] = { ne02, ne12, n_expert_used, ne11, si1, sis1, (int64_t) mmq_get_q8_1_ds_layout(src0->type), ne10_padded };
         // sized for the largest tile (ids_dst padding) and the smallest one (tile_spec count) so that projections with
         // another J_best can share the buffers; their tile_spec is rebuilt by the ids helper
@@ -478,8 +479,8 @@ void ggml_cuda_mul_mat_q(
     }
 
     if (!ids_cached) {
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_d, ids_dst_d, tile_spec_d,
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+        ggml_cuda_launch_mm_ids_helper(ids, ids_src1_d, ids_dst_d, tile_spec_d,
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -546,7 +547,7 @@ void ggml_cuda_mul_mat_q(
     args.rows_inner = rows_inner && GGML_CUDA_CC_IS_RDNA4(cc);
 
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_sorted(ctx.pool());
-    if (args.rows_inner && ne02 <= 1024 && !ggml_cuda_mmq_get_stream_k(src0->type, J_best, fallback, cc, prec_src1)) {
+    if (nonnegative_ids && args.rows_inner && ne02 <= 1024 && !ggml_cuda_mmq_get_stream_k(src0->type, J_best, fallback, cc, prec_src1)) {
         const int nseams = (ne_get_rows + J_best - 1) / J_best;
         mmq_ids_sort_tiles<<<1, 1024, 0, stream>>>(tile_spec_d, nseams, (int) ne02, J_best, tile_spec_sorted.alloc(ntj), ntj);
         CUDA_CHECK(cudaGetLastError());

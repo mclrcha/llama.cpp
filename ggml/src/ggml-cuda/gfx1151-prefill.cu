@@ -622,7 +622,8 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
         tiles.alloc(n_tiles);
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, input_rows.get(), output_rows.get(), tiles.get(),
                                        experts, T, used, channels, expert_tile, ids->nb[1] / sizeof(int32_t), channels,
-                                       false, stream);
+                                       false, static_cast<float *>(dst->data), M, dst->nb[1] / sizeof(float),
+                                       dst->nb[2] / sizeof(float), stream, dst2 ? static_cast<float *>(dst2->data) : nullptr);
     } else {
         if (w->ne[2] != 1 || ggml_nrows(dst) != T) {
             return false;

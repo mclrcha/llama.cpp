@@ -945,7 +945,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     common_models_handler models_handler;
 
     // -hf may name a preset repo, which makes this a router: settle that before deciding the role
-    if (opts.resolve_model && !params.model.hf_repo.empty()) {
+    if (opts.resolve_model && (!params.model.hf_repo.empty() || !params.speculative.draft.mparams.hf_repo.empty())) {
         try {
             models_handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
             if (common_models_handler_is_preset_repo(models_handler)) {

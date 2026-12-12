@@ -265,6 +265,18 @@ static const plan_case plan_cases[] = {
       "Q3_K_M/model-Q3_K_M-00003-of-00003.gguf"},
      "mmproj-model-f16.gguf", "model-mtp-Q8_0.gguf", "", "", ""},
 
+    {"shared Unsloth draft directory",
+     {"UD-Q4_K_XL/model-UD-Q4_K_XL.gguf", "MTP/mtp-model-Q8_0.gguf", "MTP/dflash-model-Q8_0.gguf",
+      "MTP/dflash-model-Q4_K_M.gguf", "other/dflash-model-UD-Q4_K_XL.gguf"},
+     "test/repo:UD-Q4_K_XL", "", true, false,
+     "UD-Q4_K_XL/model-UD-Q4_K_XL.gguf", {"UD-Q4_K_XL/model-UD-Q4_K_XL.gguf"},
+     "", "MTP/mtp-model-Q8_0.gguf", "MTP/dflash-model-Q4_K_M.gguf", "", ""},
+
+    {"model-specific draft before shared draft",
+     {"Q8_0/model-Q8_0.gguf", "Q8_0/dflash-model-Q4_K_M.gguf", "MTP/dflash-model-Q8_0.gguf"},
+     "test/repo:Q8_0", "", true, false,
+     "Q8_0/model-Q8_0.gguf", {"Q8_0/model-Q8_0.gguf"}, "", "", "Q8_0/dflash-model-Q4_K_M.gguf", "", ""},
+
     // a tag with no matching full model still resolves the requested sidecars
     {"hole tag sidecar", hole, "test/repo:Q4_0", "", true, false,
      "", {},

@@ -634,10 +634,10 @@ static hf_cache::hf_files get_split_files(const hf_cache::hf_files & files,
 // pick the best sibling GGUF whose filename contains `keyword` (e.g. "mmproj" / "mtp"),
 // preferring deeper shared directory prefix with the model, then exact `tag` match,
 // then closest quantization to the tag when given, or to the model otherwise
-static hf_cache::hf_file find_best_sibling(const hf_cache::hf_files & files,
-                                           const std::string        & model,
-                                           const std::string        & keyword,
-                                           const std::string        & tag = "") {
+static hf_cache::hf_file find_best_sibling(const hf_cache::hf_files      & files,
+                                           const std::string             & model,
+                                           const common_download_sidecar & sidecar,
+                                           const std::string             & tag = "") {
     hf_cache::hf_file best;
     size_t best_depth = 0;
     int best_diff = 0;
@@ -661,7 +661,7 @@ static hf_cache::hf_file find_best_sibling(const hf_cache::hf_files & files,
 
     for (const auto & f : files) {
         if (!string_ends_with(f.path, ".gguf") ||
-            f.path.find(keyword) == std::string::npos) {
+            f.path.find(sidecar.keyword) == std::string::npos) {
             continue;
         }
 
@@ -670,11 +670,14 @@ static hf_cache::hf_file find_best_sibling(const hf_cache::hf_files & files,
 
         auto [_, dir] = std::mismatch(model_parts.begin(), model_dir,
                                       sib_parts.begin(), sib_dir);
-        if (dir != sib_dir) {
+        // Unsloth puts shared draft heads in MTP/, outside the target quant's directory.
+        // Prefer a file alongside the model or in its ancestors when both layouts exist.
+        const bool shared_draft_dir = sidecar.draft && sib_parts.size() == 2 && sib_parts.front() == "MTP";
+        if (dir != sib_dir && !shared_draft_dir) {
             continue;
         }
 
-        size_t depth = dir - sib_parts.begin();
+        size_t depth = dir == sib_dir ? 1 + (dir - sib_parts.begin()) : 0;
         auto bits = extract_quant_bits(f.path);
         auto diff = std::abs(bits - model_bits);
 
@@ -883,9 +886,9 @@ common_download_hf_plan common_download_get_hf_plan(const common_params_model & 
             continue;
         }
         if (s.draft) {
-            plan.*s.file = find_best_sibling(all, primary.path, s.keyword, tag);
+            plan.*s.file = find_best_sibling(all, primary.path, s, tag);
         } else if (!primary.path.empty()) {
-            plan.*s.file = find_best_sibling(all, primary.path, s.keyword);
+            plan.*s.file = find_best_sibling(all, primary.path, s);
         }
     }
 

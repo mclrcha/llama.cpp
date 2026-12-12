@@ -98,11 +98,11 @@ llama-server -m target.gguf -md DFlash2.gguf \
 ```
 
 Unsloth provides preconverted [Qwen4-35B-A3B DFlash2 drafts](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/MTP) in Q4_K_M and Q8_0.
-Select the draft file explicitly because the same directory also contains MTP heads.
+Use `--spec-type draft-dflash2` to select the DFlash2 head from the target repository. To request the Q8_0 draft with a Q4 target, specify its quantization separately:
 
 ```bash
 llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL \
-    --spec-draft-hf unsloth/Qwen4-35B-A3B-GGUF -md MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf \
+    --spec-draft-hf unsloth/Qwen4-35B-A3B-GGUF:Q8_0 \
     --spec-type draft-dflash2 --spec-draft-n-max 3 -fa on
 ```
 

@@ -97,6 +97,15 @@ llama-server -m target.gguf -md DFlash2.gguf \
     --spec-type draft-dflash2 --spec-draft-n-max 7 -fa on --jinja
 ```
 
+Unsloth provides preconverted [Qwen4-35B-A3B DFlash2 drafts](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/MTP) in Q4_K_M and Q8_0.
+Select the draft file explicitly because the same directory also contains MTP heads.
+
+```bash
+llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL \
+    --spec-draft-hf unsloth/Qwen4-35B-A3B-GGUF -md MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 3 -fa on
+```
+
 `--spec-draft-p-min P` truncates the draft at the first step whose selector probability falls below `P`.
 
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature

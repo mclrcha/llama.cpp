@@ -1747,6 +1747,10 @@ bool llama_context::supports_state_row() const {
     return false;
 }
 
+void llama_context::set_mtp_draft_vocab(int32_t size) {
+    cparams.mtp_draft_vocab = size;
+}
+
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
@@ -4869,6 +4873,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_mtp_draft_vocab(llama_context * ctx, int32_t size) {
+    ctx->set_mtp_draft_vocab(size);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

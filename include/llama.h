@@ -1193,6 +1193,9 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // Score a token-ID prefix in a supported standalone MTP head. Zero scores the full vocabulary.
+    LLAMA_API void llama_set_mtp_draft_vocab(struct llama_context * ctx, int32_t size);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

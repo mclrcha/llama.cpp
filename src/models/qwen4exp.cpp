@@ -689,15 +689,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     // The target verifies every proposal against its full vocabulary. Keep token IDs and
     // output strides intact when scoring only a prefix of a standalone draft's output head.
-    static const int64_t draft_vocab = []() -> int64_t {
-        const char * value = std::getenv("LLAMA_QWEN4_MTP_VOCAB");
-        if (!value) {
-            return 0;
-        }
-        char * end = nullptr;
-        const long size = std::strtol(value, &end, 10);
-        return end != value && *end == '\0' && size >= 256 && size <= INT32_MAX ? size : 0;
-    }();
+    const int64_t draft_vocab = cparams.mtp_draft_vocab;
     const auto * output = model.output;
     if (draft_vocab > 0 && draft_vocab < output->ne[1] && output->type == GGML_TYPE_Q8_0 &&
             loras->empty() && !get_weight_scale(output) && !get_input_scale(output) &&

@@ -1970,6 +1970,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
     common_batch batch;
+    int32_t draft_vocab = 0;
+    struct vocab_state {
+        bool full = false;
+        int outside_run = 0;
+    };
+    std::vector<vocab_state> vocab_by_seq;
 
     std::vector<common_sampler_ptr> smpls;
 
@@ -2032,6 +2038,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_speculative_get_devices_str(this->params.devices).c_str());
 
         batch = common_batch(ctx_dft);
+
+        if (const char * value = std::getenv("LLAMA_QWEN4_MTP_VOCAB")) {
+            const llama_model * model = llama_get_model(ctx_dft);
+            char arch[64] = {};
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+            int32_t size = 0;
+            const char * end = value + std::strlen(value);
+            auto parsed = std::from_chars(value, end, size);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && size >= 256 &&
+                    size < llama_vocab_n_tokens(llama_model_get_vocab(model)) && std::strcmp(arch, "qwen4exp") == 0) {
+                draft_vocab = size;
+                vocab_by_seq.resize(n_seq);
+            }
+        }
 
         smpls.resize(n_seq);
         for (auto & s : smpls) {
@@ -2118,6 +2138,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         common_sampler_reset(smpls[seq_id].get());
 
         const int32_t N = (int32_t) prompt.size();
+        if (draft_vocab) {
+            // The vocabulary prefix covers languages and scripts unevenly. Estimate its
+            // coverage from recent ordinary prompt tokens, ignoring chat template markers.
+            const auto * vocab = llama_model_get_vocab(llama_get_model(params.ctx_dft));
+            int count = 0, outside = 0;
+            for (int32_t k = std::max(0, N - 256); k < N; ++k) {
+                const llama_token id = prompt[k];
+                if (id >= 0 && !llama_vocab_is_control(vocab, id)) {
+                    ++count;
+                    outside += id >= draft_vocab;
+                }
+            }
+            vocab_by_seq[seq_id] = {outside >= 4 && 3*outside >= count, 0};
+        }
+
         if (N <= 0) {
             return;
         }
@@ -2272,6 +2307,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
+        bool full_vocab = false;
         std::vector<bool> drafting(n_seq);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2281,6 +2317,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            if (draft_vocab) {
+                auto & state = vocab_by_seq[seq_id];
+                if (!state.full) {
+                    state.outside_run = dp.id_last >= draft_vocab ? state.outside_run + 1 : 0;
+                    state.full = state.outside_run >= 5;
+                }
+                full_vocab |= state.full;
+            }
             n_drafting++;
             drafting[seq_id] = true;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
@@ -2308,6 +2352,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // Sequences in a batch share the draft projection. The full head covers every sequence.
+        if (draft_vocab) {
+            llama_set_mtp_draft_vocab(ctx_dft, full_vocab ? 0 : draft_vocab);
+        }
         int i = 0;
 
         while (n_drafting > 0) {
@@ -2377,7 +2425,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                const int max_proposals = draft_vocab && vocab_by_seq[seq_id].full ? std::min(params.n_max, 2) : params.n_max;
+                if (max_proposals <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;

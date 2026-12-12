@@ -3296,6 +3296,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+#ifdef GGML_USE_HIP
+        const int outputs[] = { i + 2, i + 4 };
+        const ggml_op ops[] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        if (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 2]->ne[0] == 2048 &&
+                (cgraph->nodes[i + 2]->ne[2] <= 4 || cgraph->nodes[i + 2]->ne[2] >= 512) &&
+                cuda_ctx->stream_context().concurrent_events.empty() &&
+                ggml_can_fuse_subgraph(cgraph, i, 5, ops, outputs, 2) &&
+                ggml_cuda_hc_post_norm(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1],
+                                       cgraph->nodes[i + 3], cgraph->nodes[i + 4])) {
+            return 4;
+        }
+#endif
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }

@@ -1,3 +1,4 @@
+#include "gfx1151-qwen4.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -1762,6 +1763,24 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
 #ifdef GGML_USE_HIP
+    if (!ids && !fusion && src0->type == GGML_TYPE_Q8_0 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ne01 <= 248320 && ne11 >= 1 && ne11 <= 4 &&
+            (ne00 == 2048 || ne00 == 8192 || ne00 == 256 || ne00 == 4096 || ne00 == 512) &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151 && ggml_hip_qwen4_enabled()) {
+        auto launch = [&](auto tokens) {
+            constexpr int N = decltype(tokens)::value;
+            mul_mat_vec_q8_0_q8_1_strix<N, 1, 4><<<(ne01 + 3) / 4, dim3(32, 4), 0, stream>>>(
+                static_cast<const block_q8_0 *>(src0->data), reinterpret_cast<const block_q8_1 *>(src1_q8_1.get()),
+                static_cast<float *>(dst->data), ne00, ne01, ne10_padded / QK8_1);
+        };
+        switch (ne11) {
+            case 1: launch(std::integral_constant<int, 1>{}); break;
+            case 2: launch(std::integral_constant<int, 2>{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}); break;
+        }
+        return;
+    }
     // Reuse each Q8 weight block across the tokens verified in an MTP step.
     if (!ids && !fusion && src0->type == GGML_TYPE_Q8_0 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             (ne11 == 1 || ne11 == 4) && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&

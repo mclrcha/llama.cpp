@@ -5537,11 +5537,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 struct test_dsv4_hc_post_norm : public test_dsv4_hc_post {
     const bool square;
 
-    explicit test_dsv4_hc_post_norm(bool square)
-        : test_dsv4_hc_post(2560, 1, true, true), square(square) {}
+    explicit test_dsv4_hc_post_norm(bool square, int64_t width = 2560, int64_t tokens = 1, bool prescaled = true)
+        : test_dsv4_hc_post(width, tokens, true, true, prescaled, GGML_TYPE_F32, !prescaled), square(square) {}
 
     std::string op_desc(ggml_tensor *) override { return "DSV4_HC_POST_NORM"; }
-    std::string vars() override { return VAR_TO_STR(square); }
+    std::string vars() override { return VARS_TO_STR4(square, n_embd, n_tokens, gate_prescaled); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * post = test_dsv4_hc_post::build_graph(ctx);
@@ -13134,6 +13134,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post_norm(false));
     test_cases.emplace_back(new test_dsv4_hc_post_norm(true));
+    for (bool prescaled : {false, true}) {
+        test_cases.emplace_back(new test_dsv4_hc_post_norm(false, 2048, 3, prescaled));
+        test_cases.emplace_back(new test_dsv4_hc_post_norm(false, 2048, 512, prescaled));
+        test_cases.emplace_back(new test_dsv4_hc_post_norm(true, 2048, 1, prescaled));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 512, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
@@ -14668,6 +14674,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1048576, 40, 64, {1, 1}, {53, 1}));
     // CUDA mul_mat_q: > 2^31-element dst (8.9 GB), the dst offset of column tiles starting past column 8648 does not fit in 32 bits
     // (same shape class as a 248k-vocab output head with a 16k ubatch of outputs)
+    for (int n : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 248320, 8960, 32, {1, 1}, {1, 1}));
 
     // kernel_mul_mm_id: the index of tokens 32768-33791 does not fit in 16 bits (about 0.3 GB peak memory).

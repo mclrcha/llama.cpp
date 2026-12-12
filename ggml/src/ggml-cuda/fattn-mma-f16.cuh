@@ -547,6 +547,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     // FIXME this is causing performance regressions on AMD/V100.
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool KV_indirection = true;
+#elif defined(__gfx1151__) && defined(AMD_WMMA_AVAILABLE)
+    constexpr bool KV_indirection = use_sparse || (DKQ == 256 && DV == 256);
 #else
     constexpr bool KV_indirection = use_sparse;
 #endif // TURING_MMA_AVAILABLE
@@ -1211,6 +1213,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // FIXME this is causing performance regressions on AMD/V100.
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool KV_indirection = true;
+#elif defined(__gfx1151__) && defined(AMD_WMMA_AVAILABLE)
+    constexpr bool KV_indirection = use_sparse || (DKQ == 256 && DV == 256);
 #else
     constexpr bool KV_indirection = use_sparse;
 #endif // TURING_MMA_AVAILABLE

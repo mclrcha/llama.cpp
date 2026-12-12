@@ -658,6 +658,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+    if (n_outputs == 0 && cparams.embeddings_nextn_masked && !cparams.embeddings && !cparams.cb_eval &&
+            !cparams.training && std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+                                             [](bool active) { return active; })) {
+        // The attention builder already expanded the K/V and pooled-index writes. Catch-up
+        // has no requested hidden rows or logits, so the remaining block has no consumers.
+        ggml_build_forward_expand(gf, inp_out_ids);
+        return;
+    }
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
@@ -679,7 +687,29 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // The target verifies every proposal against its full vocabulary. Keep token IDs and
+    // output strides intact when scoring only a prefix of a standalone draft's output head.
+    static const int64_t draft_vocab = []() -> int64_t {
+        const char * value = std::getenv("LLAMA_QWEN4_MTP_VOCAB");
+        if (!value) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long size = std::strtol(value, &end, 10);
+        return end != value && *end == '\0' && size >= 256 && size <= INT32_MAX ? size : 0;
+    }();
+    const auto * output = model.output;
+    if (draft_vocab > 0 && draft_vocab < output->ne[1] && output->type == GGML_TYPE_Q8_0 &&
+            loras->empty() && !get_weight_scale(output) && !get_input_scale(output) &&
+            (!hdmd || hdmd->rot.count(output) == 0)) {
+        auto * prefix = ggml_view_2d(ctx0, model.output, output->ne[0], draft_vocab, output->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, prefix, cur);
+        prec_policy.apply(cur, model.output);
+        auto * tail = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, output->ne[1] - draft_vocab, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, tail, 0);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -758,7 +788,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, idx->get_n_kv());
 
         return res;
     }
@@ -776,7 +806,19 @@ public:
     // the query tile of the flash attention kernels
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv) {
+        static const uint32_t min_size = []() -> uint32_t {
+            const char * value = std::getenv("LLAMA_QWEN4_ROWS_MIN");
+            if (!value) {
+                return 0;
+            }
+            char * end = nullptr;
+            const long size = std::strtol(value, &end, 10);
+            return end != value && *end == 0 && size > 0 && size <= INT32_MAX ? size : 0;
+        }();
+        if (n_kv < min_size) {
+            return 0;
+        }
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
@@ -831,7 +873,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->n_kv);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -988,7 +1030,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_group = inp_kpool->n_group;
-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        int64_t n_res = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        static const bool compact_rows = [] {
+            const char * value = std::getenv("GGML_HIP_QWEN4");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (compact_rows && n_group > 1) {
+            const int64_t max_rows = std::min(n_pool, n_group*n_top_pool)*kpool + n_group*(kpool - 1);
+            n_res = std::min<int64_t>(n_res, GGML_PAD(max_rows, 256));
+        }
 
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]

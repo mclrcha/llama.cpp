@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "gfx1151-qwen4.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
@@ -337,7 +338,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
 #ifdef GGML_USE_HIP
-    const bool mix_four = (n_embd == 2048 && n_tokens <= 4) ||
+    const bool mix_four = (n_embd == 2048 && (n_tokens <= 4 || (n_tokens >= 256 && n_tokens <= 2048 && ggml_hip_qwen4_enabled()))) ||
                           (n_embd == 2560 && (n_tokens <= 4 || n_tokens >= 32) && n_tokens <= 1024);
     if (dst->type == GGML_TYPE_F32 && gated && hc == 4 && mix_four &&
             ggml_is_contiguous(x) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst) &&
@@ -371,11 +372,11 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 #ifdef GGML_USE_HIP
 // Keep the combined residual in registers until the next HC mix's RMS normalization.
-// One block handles one (token, stream) row. The 1024-lane reduction matches rms_norm_f32.
+// One block handles one (token, stream) row.
+template <int width, int threads>
 static __global__ void hc_post_norm_four(const float4 * x, const float4 * residual, const float * gate,
                                          const float4 * gamma, float4 * combined, float4 * normalized,
                                          int64_t gate_s0, int64_t gate_s1, float gate_in, float gate_out, float eps) {
-    constexpr int width = 2560;
     constexpr int nv = width / 4;
     const int lane = threadIdx.x;
     const int row = blockIdx.x;
@@ -392,7 +393,7 @@ static __global__ void hc_post_norm_four(const float4 * x, const float4 * residu
         ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
     }
     __shared__ float partial[32];
-    ss = block_reduce<block_reduce_method::SUM, 1024>(ss, partial);
+    ss = block_reduce<block_reduce_method::SUM, threads>(ss, partial);
     if (lane < nv) {
         const float inv = rsqrtf(ss / width + eps);
         const float4 g = gamma[stream*nv + lane];
@@ -404,14 +405,14 @@ bool ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post,
                             const ggml_tensor * scale_out, const ggml_tensor * norm, ggml_tensor * mul) {
     const ggml_tensor * x = post->src[0];
     const ggml_tensor * residual = post->src[1];
-    const ggml_tensor * gate = scale_in->src[0];
+    const ggml_tensor * gate = scale_in ? scale_in->src[0] : scale_out->src[0]->src[0];
     const ggml_tensor * gamma = mul->src[1];
     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_GFX1151 || post->src[3] ||
-            post->ne[0] != 2560 || post->ne[1] != 4 || (post->ne[2] > 4 && post->ne[2] < 512) || post->ne[2] > 1024 ||
+            (post->ne[0] != 2560 && !(post->ne[0] == 2048 && ggml_hip_qwen4_enabled())) || post->ne[1] != 4 || (post->ne[2] > 4 && post->ne[2] < 512) || post->ne[2] > 1024 ||
             post->ne[3] != 1 || norm->src[0] != post || mul->src[0] != norm ||
             gamma == norm || // the fused kernel never writes the intermediate normalization to memory
-            gamma->ne[0] != 2560 || gamma->ne[1] != 4 || ggml_nrows(gamma) != 4 ||
-            x->ne[0] != 2560 || ggml_nrows(x) != post->ne[2] ||
+            gamma->ne[0] != post->ne[0] || gamma->ne[1] != 4 || ggml_nrows(gamma) != 4 ||
+            x->ne[0] != post->ne[0] || ggml_nrows(x) != post->ne[2] ||
             gate->type != GGML_TYPE_F32 || gate->ne[0] != 4 || gate->ne[1] != post->ne[2] ||
             ggml_nrows(gate) != post->ne[2] ||
             !ggml_are_same_shape(post, residual) || !ggml_are_same_shape(post, mul)) {
@@ -443,11 +444,13 @@ bool ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post,
             return false;
         }
     }
-    hc_post_norm_four<<<post->ne[2]*4, 1024, 0, ctx.stream()>>>(
+    const bool narrow = post->ne[0] == 2048;
+    auto kernel = narrow ? hc_post_norm_four<2048, 512> : hc_post_norm_four<2560, 1024>;
+    kernel<<<post->ne[2]*4, narrow ? 512 : 1024, 0, ctx.stream()>>>(
             static_cast<const float4 *>(x->data), static_cast<const float4 *>(residual->data),
             static_cast<const float *>(gate->data), static_cast<const float4 *>(gamma->data),
             static_cast<float4 *>(post->data), static_cast<float4 *>(mul->data),
-            gate->nb[0] / sizeof(float), gate->nb[1] / sizeof(float), ggml_get_op_params_f32(scale_in, 0),
+            gate->nb[0] / sizeof(float), gate->nb[1] / sizeof(float), scale_in ? ggml_get_op_params_f32(scale_in, 0) : 1.0f,
             ggml_get_op_params_f32(scale_out, 0), ggml_get_op_params_f32(norm, 0));
     return true;
 }

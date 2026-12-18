@@ -1,3 +1,5 @@
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "im2col.cuh"
 
 #define MAX_GRIDDIM_Y 65535

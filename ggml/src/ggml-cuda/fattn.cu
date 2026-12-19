@@ -1271,3 +1271,28 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
+
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_try_fattn_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * sel) {
+    // Match the normal dispatch exactly, including its extra allocation for dequantized K/V.
+    if (!GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) || dst->src[1]->ne[1] < 32768) {
+        return false;
+    }
+    const auto kernel = ggml_cuda_get_best_fattn_kernel(ctx.device, dst);
+    const bool decode = (kernel == BEST_FATTN_KERNEL_TILE || kernel == BEST_FATTN_KERNEL_VEC) &&
+                         ggml_cuda_flash_attn_ext_rdna4_dec_supported(ctx.device, dst);
+    if (!decode && (kernel != BEST_FATTN_KERNEL_MMA_F16 || !ggml_cuda_flash_attn_ext_rdna4_supported(ctx.device, dst))) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx.device);
+    if (!ggml_cuda_fattn_qsa_mask(ctx, dst, sel, decode)) {
+        return false;
+    }
+    if (decode) {
+        ggml_cuda_flash_attn_ext_rdna4_dec(ctx, dst, true);
+    } else {
+        ggml_cuda_flash_attn_ext_rdna4(ctx, dst, true);
+    }
+    return true;
+}
+#endif

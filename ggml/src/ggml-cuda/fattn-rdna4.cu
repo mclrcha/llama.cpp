@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "fattn-common.cuh"
 #include "fattn-rdna4.cuh"
@@ -119,7 +120,9 @@ static __global__ void fattn_rdna4_kv_bounds_init(int2 * __restrict__ KV_bounds,
 }
 
 // Sparse prefill. Four lanes test one 32-row KV tile against all 16 queries sharing the tile.
-// Only an exact -inf in every mask entry allows a tile to be skipped, regardless of the sparsity hint.
+// A dense mask skips a tile only when all entries are -inf. The binary QSA mask also
+// exposes the union per four cells for the ordered gather in the packed kernel.
+template <bool packed>
 static __global__ void fattn_r4_mark_tiles(const char * mask, uint8_t * live, const int ne01, const int steps,
         const int nb31, const int64_t nb33) {
 #ifdef FATTN_RDNA4_AVAILABLE
@@ -130,12 +133,27 @@ static __global__ void fattn_r4_mark_tiles(const char * mask, uint8_t * live, co
     if (step < steps) {
         const int end = min(tile*16 + 16, ne01);
 #pragma unroll 4
-        for (int q = tile*16; q < end; ++q) {
+        for (int q = tile*16 + (packed ? lane%4 : 0); q < end; q += (packed ? 4 : 1)) {
             const char * row = mask + blockIdx.z*nb33 + int64_t(q)*nb31;
+            if constexpr (packed) {
+                bits |= ((const uint32_t *) row)[step];
+                continue;
+            }
             const uint4 v = ((const uint4 *) row)[4*step + lane%4];
             constexpr uint32_t drop = 0xfc00fc00u;
             bits |= (v.x ^ drop) | (v.y ^ drop) | (v.z ^ drop) | (v.w ^ drop);
         }
+    }
+    if constexpr (packed) {
+        bits |= ggml_cuda_shfl_xor(bits, 1);
+        bits |= ggml_cuda_shfl_xor(bits, 2);
+        if (step < steps) {
+            const uint32_t pair = bits >> (8*(lane%4));
+            const size_t j = (size_t(tile)*steps + step)*8 + 2*(lane%4);
+            live[j] = pair & 15;
+            live[j + 1] = (pair >> 4) & 15;
+        }
+        return;
     }
     const uint32_t ballot = __builtin_amdgcn_ballot_w32(bits != 0);
     if (step < steps && lane%4 == 0) {
@@ -148,22 +166,28 @@ static __global__ void fattn_r4_mark_tiles(const char * mask, uint8_t * live, co
 }
 
 // One wave per query tile produces the ordered list, shared across all heads. The final entry is its length.
+template <bool packed>
 static __global__ void fattn_r4_pack_tiles(const uint8_t * flags, int * lists, const int steps) {
 #ifdef FATTN_RDNA4_AVAILABLE
     const uint8_t * live = flags + size_t(blockIdx.x)*steps;
-    int * list = lists + size_t(blockIdx.x)*(steps + 1);
+    int * list = lists + size_t(blockIdx.x)*(steps + (packed ? 8 : 1));
     const int lane = threadIdx.x;
     int count = 0;
     for (int i = 0; i < steps; i += WARP_SIZE) {
         const bool keep = i + lane < steps && live[i + lane] != 0;
         const uint32_t ballot = __builtin_amdgcn_ballot_w32(keep);
         if (keep) {
-            list[count + __popc(ballot & ((1u << lane) - 1))] = (i + lane)*fattn_r4::BC;
+            list[count + __popc(ballot & ((1u << lane) - 1))] = (i + lane)*(packed ? 4 : fattn_r4::BC);
         }
         count += __popc(ballot);
     }
     if (lane == 0) {
-        list[steps] = count*fattn_r4::BC;
+        if constexpr (packed) {
+            while (count%8) {
+                list[count++] = -1;
+            }
+        }
+        list[steps] = count*(packed ? 4 : fattn_r4::BC);
     }
 #else
     GGML_UNUSED_VARS(flags, lists, steps);
@@ -182,7 +206,16 @@ static __device__ __forceinline__ void fattn_r4d_dequant8(const int2 q, const ha
     v[3] = __hmul2(make_half2(b.z, b.w), d2);
 }
 
-template <int NW, bool use_mask, bool q8, int V_MODE = 0, bool reuse_lds = false, bool wave_phases = false, bool sparse = false>
+// Each lane scores eight keys. A negative group denotes padding in the last tile.
+static __device__ __forceinline__ int4 fattn_r4_group_mask(const char * row, const int * groups, int first) {
+    auto visible = [&](int i) {
+        const int pos = groups[i];
+        return pos < 0 ? 0 : (((const uint8_t *) row)[pos/8] >> (pos%8)) & 15;
+    };
+    return make_int4(visible(first) | (visible(first + 1) << 4), 0, 0, 0);
+}
+
+template <int NW, bool use_mask, bool q8, int V_MODE = 0, bool reuse_lds = false, bool wave_phases = false, bool sparse = false, bool packed = false>
 __launch_bounds__(NW*WARP_SIZE, 1)
 static __global__ void fattn_rdna4_d256(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
@@ -255,15 +288,16 @@ static __global__ void fattn_rdna4_d256(
     int kv_nm  = 0;
     const int * list = nullptr;
     if constexpr (sparse) {
-        list = lists + (size_t(seq)*gridDim.x + tile)*(ne11/BC + 1);
-        kv_end = list[ne11/BC];
+        const int steps = ne11/(packed ? 4 : BC);
+        list = lists + (size_t(seq)*gridDim.x + tile)*(steps + (packed ? 8 : 1));
+        kv_end = list[steps];
     } else if (use_mask) {
         const int2 b = KV_bounds[seq*gridDim.x + tile];
         kv_end = min(b.x*KV_MAX_STEP, ne11);
         kv_nm  = min(b.y*KV_MAX_STEP, kv_end);
     }
 
-    auto kv_offset = [&](int pos) { return sparse ? list[pos/BC] : pos; };
+    auto kv_offset = [&](int pos) { return sparse && !packed ? list[pos/BC] : pos; };
 
     // Register staging of the next K/V tile.
     // K: 32/NW chunks of 16 bytes per thread, rows tid/32 + NW i, head dims [8 (tid%32), 8 (tid%32) + 8).
@@ -287,20 +321,30 @@ static __global__ void fattn_rdna4_d256(
         st.m = *(const int4 *) (mrow + int64_t(kv0 + 16*c + 8*h)*sizeof(half));
     };
     auto load_tile = [&](stage & st, const int kv0, auto with_mask) {
-        if constexpr (decltype(with_mask)::value) {
+        int ka = kv0 + krow;
+        int kb = ka + NW;
+        int va = kv0 + 2*lq;
+        if constexpr (packed) {
+            // Assemble a 32-row WMMA tile from eight live groups of four consecutive cells.
+            const int * rows = list + kv0/4;
+            st.m = fattn_r4_group_mask(mrow, rows, 4*c + 2*h);
+            ka = max(0, rows[krow/4]) + krow%4;
+            kb = max(0, rows[krow/4+4]) + krow%4;
+            va = max(0, rows[lq/2]) + 2*(lq%2);
+        } else if constexpr (decltype(with_mask)::value) {
             load_mask(st, kv0);
         }
         if constexpr (q8) {
             // chunk of 8 values c: q8_0 block c/4, quants at byte 2 + 8 (c % 4) (2 byte aligned loads)
-            const char * k0 = Kh + int64_t(kv0 + krow)*nb11 + 34*(kcol >> 2);
+            const char * k0 = Kh + 34*(kcol >> 2);
             const int ko = 2 + 8*(kcol & 3);
 #pragma unroll
             for (int i = 0; i < (NW == 8 ? 4 : 2); ++i) {
-                const char * kr = k0 + int64_t(NW*i)*nb11;
+                const char * kr = k0 + int64_t(packed && i == 1 ? kb : ka + NW*i)*nb11;
                 st.kd[i] = *(const half *) kr;
                 st.kq[i] = *(const int2 *) (kr + ko);
             }
-            const char * v0 = Vh + int64_t(kv0 + 2*lq)*nb21;
+            const char * v0 = Vh + int64_t(va)*nb21;
 #pragma unroll
             for (int i = 0; i < (NW == 8 ? 4 : 2); ++i) {
                 const int vc = i < 2 ? vcA : vcB;
@@ -310,9 +354,9 @@ static __global__ void fattn_rdna4_d256(
             }
             return;
         }
-        const char * k0 = Kh + int64_t(kv0 + krow)*nb11 + kcol*16;
+        const char * k0 = Kh + int64_t(ka)*nb11 + kcol*16;
         st.k0 = *(const int4 *) (k0);
-        st.k1 = *(const int4 *) (k0 + NW*int64_t(nb11));
+        st.k1 = *(const int4 *) (Kh + int64_t(kb)*nb11 + kcol*16);
         if constexpr (NW == 8) {
             st.k2 = *(const int4 *) (k0 + 16*int64_t(nb11));
             st.k3 = *(const int4 *) (k0 + 24*int64_t(nb11));
@@ -333,7 +377,7 @@ static __global__ void fattn_rdna4_d256(
                 *vv[i] = *(const int4 *) &v;
             }
         } else {
-            const char * v0 = Vh + int64_t(kv0 + 2*lq)*nb21;
+            const char * v0 = Vh + int64_t(va)*nb21;
             st.v0 = *(const int4 *) (v0        + vcA*16);
             st.v1 = *(const int4 *) (v0 + nb21 + vcA*16);
             if constexpr (NW == 8) {
@@ -477,7 +521,8 @@ static __global__ void fattn_rdna4_d256(
             const half8 mk = *(const half8 *) &mcur;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                s[i] += 1.4426950408889634f*float(mk[i]);
+                const float bias = packed ? (mcur.x & (1 << i) ? 0.0f : -INFINITY) : 1.4426950408889634f*float(mk[i]);
+                s[i] += bias;
             }
         }
 
@@ -761,7 +806,7 @@ static __global__ void fattn_rdna4_v_to_f16_transposed(
     *(int4 *) (dst + offset) = *(const int4 *) &out;
 }
 
-void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool packed) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
@@ -826,7 +871,7 @@ void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor
     const int nq     = fattn_r4::nq(nw) >> hp_log2; // tokens per tile
     const int ntiles = (ne01 + nq - 1)/nq;
 
-    const int     nb31 = mask ? mask->nb[1] : 0;
+    const int     nb31 = packed ? ne11/8 : mask ? mask->nb[1] : 0;
     const int64_t nb33 = mask && mask->ne[3] > 1 ? mask->nb[3] : 0;
 
     // The bounds depend only on the mask and the tiling: the attention layers of a graph share them.
@@ -835,20 +880,23 @@ void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor
     const int2 * KV_bounds = nullptr;
     static const bool skip_masked = fattn_r4_env("GGML_HIP_FA_R4_SPARSE", 1) != 0;
     const int budget = ggml_get_op_params_i32(dst, 4);
-    const bool sparse = skip_masked && mask && nq == 16 && nw == 16 && !q8 && !variant &&
+    const bool sparse = skip_masked && mask && nq == 16 && nw == 16 && (!q8 || packed) && !variant &&
             budget > 0 && ne11 >= 8LL*budget && ne11 >= 16384 && ntiles <= 65535 && ne03 <= 65535 &&
             int64_t(ntiles)*ne03 <= INT_MAX;
     ggml_cuda_pool_alloc<uint8_t> flags(ctx.pool());
     ggml_cuda_pool_alloc<int> indices(ctx.pool());
+    GGML_ASSERT(!packed || sparse);
     if (sparse) {
         const int steps = ne11/fattn_r4::BC;
         const int n = ntiles*ne03;
-        flags.alloc(size_t(n)*steps);
-        indices.alloc(size_t(n)*(steps + 1));
-        fattn_r4_mark_tiles<<<dim3((steps + 63)/64, ntiles, ne03), 256, 0, stream>>>(
+        const int factor = packed ? fattn_r4::BC/4 : 1;
+        flags.alloc(size_t(n)*factor*steps);
+        indices.alloc(size_t(n)*factor*(steps + 1));
+        (packed ? fattn_r4_mark_tiles<true> : fattn_r4_mark_tiles<false>)<<<dim3((steps + 63)/64, ntiles, ne03), 256, 0, stream>>>(
                 (const char *) mask->data, flags.get(), ne01, steps, nb31, nb33);
         CUDA_CHECK(cudaGetLastError());
-        fattn_r4_pack_tiles<<<n, WARP_SIZE, 0, stream>>>(flags.get(), indices.get(), steps);
+        (packed ? fattn_r4_pack_tiles<true> : fattn_r4_pack_tiles<false>)<<<n, WARP_SIZE, 0, stream>>>(
+                flags.get(), indices.get(), steps*factor);
         CUDA_CHECK(cudaGetLastError());
     } else if (mask) {
         const int nchunks = (ne11 + fattn_r4::KV_MAX_STEP - 1)/fattn_r4::KV_MAX_STEP;
@@ -887,7 +935,10 @@ void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor
         else { FATTN_R4_EXPERIMENT(false, V, R, P); } \
     } while (0)
     if (sparse) {
-        fattn_rdna4_d256<16, true, false, 0, false, false, true><<<grid, block, fattn_r4::smem(16), stream>>>(FATTN_R4_ARGS);
+        auto kernel = q8     ? fattn_rdna4_d256<16, true, true,  0, false, false, true, true>
+                    : packed ? fattn_rdna4_d256<16, true, false, 0, false, false, true, true>
+                             : fattn_rdna4_d256<16, true, false, 0, false, false, true>;
+        kernel<<<grid, block, fattn_r4::smem(16), stream>>>(FATTN_R4_ARGS);
     } else if (variant == 1) {
         FATTN_R4_EXPERIMENT_MASK(1, false, false);
     } else if (variant == 2) {
@@ -941,7 +992,44 @@ constexpr int smem(const int nwd) { return K_BYTES + VT_BYTES + nwd*256*4; }
 }
 
 
-template <int NWD, bool group_v_loads = false, bool split_queries = false, bool sparse_tiles = false>
+// One wave per split. Keep all four cells whenever any query sees a cell in that group.
+// Store the offsets in increasing order and pad the last WMMA tile with masked groups.
+static __global__ void fattn_r4_dec_lists(const uint32_t * mask, int * lists, int steps, int nq) {
+#ifdef FATTN_RDNA4_AVAILABLE
+    const int lane = threadIdx.x;
+    const int s0 = int(int64_t(blockIdx.x    )*steps/gridDim.x);
+    const int s1 = int(int64_t(blockIdx.x + 1)*steps/gridDim.x);
+    int * list = lists + size_t(s0)*8 + blockIdx.x;
+    int count = 0;
+    for (int j = s0; j < s1; j += 4) {
+        const int word = j + lane/8;
+        uint32_t live = 0;
+        if (word < s1) {
+            for (int i = 0; i < nq; ++i) {
+                live |= mask[size_t(i)*steps + word];
+            }
+        }
+        const bool keep = (live >> (4*(lane%8))) & 15u;
+        const uint32_t ballot = __builtin_amdgcn_ballot_w32(keep);
+        if (keep) {
+            list[1 + count + __popc(ballot & ((1u << lane) - 1))] = word*32 + 4*(lane%8);
+        }
+        count += __popc(ballot);
+    }
+    const int padded = (count + 7) & ~7;
+    if (count + lane < padded) {
+        list[1 + count + lane] = -1;
+    }
+    if (!lane) {
+        list[0] = padded/8;
+    }
+#else
+    GGML_UNUSED_VARS(mask, lists, steps, nq);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int NWD, bool group_v_loads = false, bool split_queries = false, bool sparse_tiles = false, bool packed = false>
 __launch_bounds__(NWD*WARP_SIZE, 1)
 static __global__ void fattn_rdna4_dec_q8(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
@@ -950,7 +1038,7 @@ static __global__ void fattn_rdna4_dec_q8(
         const int nb01, const int nb02, const int64_t nb03,
         const int nb11, const int nb12, const int64_t nb13,
         const int nb21, const int nb22, const int64_t nb23,
-        const int nb31, const int64_t nb33) {
+        const int nb31, const int64_t nb33, const int * lists) {
 #ifdef FATTN_RDNA4_AVAILABLE
     using namespace fattn_r4d;
     typedef fattn_r4_half8  half8;
@@ -1023,21 +1111,31 @@ static __global__ void fattn_rdna4_dec_q8(
     auto v_group = [&](int i) {
         return group_v_loads ? lane%4 + 4*(w/2) + 8*i : 8*w + h + 2*i;
     };
+    const int s0 = int(int64_t(part    )*nsteps/np);
+    const int s1 = int(int64_t(part + 1)*nsteps/np);
+    const int * list = packed ? lists + size_t(s0)*8 + part : nullptr;
     auto load_tile = [&](stage & st, const int kv0) {
-        st.m = *(const int4 *) (mrow + int64_t(kv0 + 16*c + 8*h)*sizeof(half));
+        const int * rows = packed ? list + 1 + kv0/4 : nullptr;
+        if constexpr (packed) {
+            st.m = fattn_r4_group_mask(mrow, rows, 4*c + 2*h);
+        } else {
+            st.m = *(const int4 *) (mrow + int64_t(kv0 + 16*c + 8*h)*sizeof(half));
+        }
         if (!loader) {
             return;
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const char * kr = Kh + int64_t(kv0 + krow + 8*i)*nb11;
+            const int ki = packed ? max(0, rows[krow/4 + 2*i]) + krow%4 : kv0 + krow + 8*i;
+            const char * kr = Kh + int64_t(ki)*nb11;
             st.kd[i] = *(const half *) (kr + kd_o);
             st.kq[i] = *(const int4 *) (kr + kq_o);
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int cv = v_group(i);
-            const char * vr = Vh + int64_t(kv0 + 2*v_pair)*nb21 + (cv >> 2)*QB;
+            const int vi = packed ? max(0, rows[v_pair/2]) + 2*(v_pair%2) : kv0 + 2*v_pair;
+            const char * vr = Vh + int64_t(vi)*nb21 + (cv >> 2)*QB;
             st.vd0[i] = *(const half *) (vr);
             st.vd1[i] = *(const half *) (vr + nb21);
             st.vq0[i] = *(const int2 *) (vr        + 2 + 8*(cv & 3));
@@ -1128,7 +1226,8 @@ static __global__ void fattn_rdna4_dec_q8(
             const half8 mk = *(const half8 *) &mcur;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                s[i] = (s[i] + s1[i] + float(mk[i]))*log2e;
+                const float bias = packed ? (mcur.x & (1 << i) ? 0.0f : -INFINITY) : float(mk[i]);
+                s[i] = (s[i] + s1[i] + bias)*log2e;
             }
         }
 
@@ -1213,10 +1312,16 @@ static __global__ void fattn_rdna4_dec_q8(
         }
     };
 
-    const int s0 = int(int64_t(part    )*nsteps/np);
-    const int s1 = int(int64_t(part + 1)*nsteps/np);
     stage st;
-    if constexpr (sparse_tiles) {
+    if constexpr (packed) {
+        const int count = list[0];
+        if (count > 0) {
+            load_tile(st, 0);
+        }
+        for (int i = 0; i < count; ++i) {
+            step(st, i*BC, i + 1 < count);
+        }
+    } else if constexpr (sparse_tiles) {
         // A wave tests eight 32-row tiles at a time, four lanes per tile.
         // Every wave sees the same query masks and reaches the block barriers together.
         constexpr int tiles_per_wave = WARP_SIZE/4;
@@ -1276,7 +1381,7 @@ static __global__ void fattn_rdna4_dec_q8(
     }
 #else
     GGML_UNUSED_VARS(Q, K, V, mask, dst, dst_meta, scale, ne01, ne02, gqa, nsteps, nb01, nb02, nb03,
-        nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33);
+        nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, lists);
     NO_DEVICE_CODE;
 #endif // FATTN_RDNA4_AVAILABLE
 }
@@ -1356,7 +1461,7 @@ bool ggml_cuda_flash_attn_ext_rdna4_dec_supported(int device, const ggml_tensor 
 #endif // defined(GGML_USE_HIP)
 }
 
-void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool packed) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
@@ -1394,6 +1499,12 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
     }
 
     const int64_t nb33 = mask->ne[3] > 1 ? mask->nb[3] : 0;
+    ggml_cuda_pool_alloc<int> indices(ctx.pool());
+    if (packed) {
+        indices.alloc(size_t(nsteps)*8 + pb);
+        fattn_r4_dec_lists<<<pb, WARP_SIZE, 0, stream>>>((const uint32_t *) mask->data, indices.get(), nsteps, ne01);
+        CUDA_CHECK(cudaGetLastError());
+    }
     const dim3 grid(K->ne[2], pb, ne03*query_groups);
     auto launch = [&](auto nwd) {
         constexpr int NWD = decltype(nwd)::value;
@@ -1407,7 +1518,8 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
         const int max_visible = ggml_get_op_params_i32(dst, 4);
         if (ne01 <= 8 && ne02 == 16 && gqa == 8 && K->ne[1] >= 32768 &&
                 max_visible > 0 && max_visible <= K->ne[1]/8) {
-            kernel = fattn_rdna4_dec_q8<NWD, false, false, true>;
+            kernel = packed ? fattn_rdna4_dec_q8<NWD, false, false, true, true>
+                            : fattn_rdna4_dec_q8<NWD, false, false, true>;
         }
         if constexpr (NWD == fattn_r4d::NW) {
             const size_t head_bytes = ggml_row_size(K->type, fattn_r4d::D);
@@ -1420,7 +1532,7 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
         kernel<<<grid, dim3(WARP_SIZE, NWD), fattn_r4d::smem(NWD), stream>>>(
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, out, dst_meta.ptr,
             scale, ne01, ne02, gqa, nsteps, Q->nb[1], Q->nb[2], Q->nb[3],
-            K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], mask->nb[1], nb33);
+            K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], packed ? K->ne[1]/8 : mask->nb[1], nb33, indices.get());
     };
     if (ncols <= 32) {
         launch(std::integral_constant<int, fattn_r4d::NW>{});
@@ -1438,3 +1550,89 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
         CUDA_CHECK(cudaGetLastError());
     }
 }
+
+#if defined(GGML_USE_HIP)
+// With a zero base mask the selection is binary. Write one bit per cell in the
+// existing selection buffer. Both kernels still visit the live tiles in KV order.
+static __global__ void fattn_r4_qsa_bits(
+        const int32_t * picks, const float * scores, const int32_t * blocks, const int32_t * tail,
+        uint32_t * words, const int nkv, const int n_top, const int n_pool) {
+    const int row = blockIdx.x;
+    uint32_t * out = words + size_t(row)*(nkv/32);
+    for (int j = threadIdx.x; j < nkv/32; j += blockDim.x) {
+        out[j] = 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_top + 3; i += blockDim.x) {
+        if (i >= n_top) {
+            const int c = tail[3*row + i - n_top];
+            if (unsigned(c) < unsigned(nkv)) {
+                atomicOr(out + c/32, 1u << (c%32));
+            }
+            continue;
+        }
+        const int p = picks[size_t(row)*n_top + i];
+        if (unsigned(p) >= unsigned(n_pool) || !(scores[size_t(row)*n_pool + p] > -INFINITY)) {
+            continue;
+        }
+        const int4 ids = ((const int4 *) blocks)[p];
+        if (unsigned(ids.x) < unsigned(nkv) && ids.x%4 == 0 &&
+                ids.y == ids.x + 1 && ids.z == ids.x + 2 && ids.w == ids.x + 3) {
+            atomicOr(out + ids.x/32, 15u << (ids.x%32));
+        } else {
+            const int cells[4] = {ids.x, ids.y, ids.z, ids.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int c = cells[k];
+                if (unsigned(c) < unsigned(nkv)) {
+                    atomicOr(out + c/32, 1u << (c%32));
+                }
+            }
+        }
+    }
+}
+
+bool ggml_cuda_fattn_qsa_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * sel, bool decode) {
+    // Bit 0 enables decode and bit 1 enables prefill. Zero keeps the unfused path.
+    static const int mode = fattn_r4_env("GGML_HIP_QSA_BITS", 3);
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * v = dst->src[2];
+    const auto * mask = dst->src[3];
+    const auto * base = sel->src[0];
+    const auto * top = sel->src[1];
+    const auto * score = sel->src[2];
+    const auto * blocks = sel->src[3];
+    const auto * tail = sel->src[4];
+    const int64_t n = q->ne[1];
+    const int64_t nkv = k->ne[1];
+    const int budget = ggml_get_op_params_i32(dst, 4);
+    if (!(mode & (decode ? 1 : 2)) || !mask || !base || !top || !score || !blocks || !tail ||
+            k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 || q->ne[2] != 16 || k->ne[2] != 2 ||
+            q->ne[3] != 1 || n < 1 || n > 65535 || nkv > INT_MAX || nkv%32 != 0 ||
+            budget <= 0 || nkv < 8LL*budget || (decode && n > 8) ||
+            !ggml_is_matrix(sel) || sel->type != GGML_TYPE_F16 || sel->ne[0] != nkv || sel->ne[1] != n ||
+            !ggml_is_contiguous(sel) || (uintptr_t) sel->data%4 || sel->data != mask->data ||
+            !ggml_are_same_shape(sel, mask) || !ggml_is_contiguous(mask) ||
+            base->op != GGML_OP_FILL || ggml_get_op_params_f32(base, 0) != 0.0f ||
+            top->type != GGML_TYPE_I32 || !ggml_is_matrix(top) || !ggml_is_contiguous(top) ||
+            top->ne[0] < 1 || top->ne[0] > 65536 || top->ne[1] != n ||
+            !ggml_is_matrix(score) || !ggml_is_contiguous(score) || score->type != GGML_TYPE_F32 ||
+            score->ne[1] != n || score->ne[0] > INT_MAX ||
+            !ggml_is_matrix(blocks) || !ggml_is_contiguous(blocks) || blocks->type != GGML_TYPE_I32 ||
+            blocks->ne[0] != 4 || blocks->ne[1] != score->ne[0] || (uintptr_t) blocks->data%16 ||
+            !ggml_is_matrix(tail) || !ggml_is_contiguous(tail) || tail->type != GGML_TYPE_I32 ||
+            tail->ne[0] != 3 || tail->ne[1] != n) {
+        return false;
+    }
+    // Require the 16-query sparse prefill path. Other layouts need the normal F16 mask.
+    if (!decode && (fattn_r4_env("GGML_HIP_FA_R4_NW", 16) != 16 || fattn_r4_env("GGML_HIP_FA_R4_HP", 64) < 8 ||
+            fattn_r4_env("GGML_HIP_FA_R4_VARIANT", 0) || !fattn_r4_env("GGML_HIP_FA_R4_SPARSE", 1))) {
+        return false;
+    }
+    fattn_r4_qsa_bits<<<n, 512, 0, ctx.stream()>>>((const int32_t *) top->data, (const float *) score->data,
+        (const int32_t *) blocks->data, (const int32_t *) tail->data, (uint32_t *) sel->data, nkv, top->ne[0], score->ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif

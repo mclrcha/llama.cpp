@@ -1125,6 +1125,38 @@ struct test_top_k_mask : public test_case {
     }
 };
 
+// Full QSA selection and attention, including out-of-range cells and masked scores.
+struct test_flash_attn_qsa : public test_case {
+    test_top_k_mask selection;
+
+    test_flash_attn_qsa(int64_t n, bool contiguous) :
+        selection(GGML_TYPE_F16, 33024, 4, 8320, 512, 3, true, n, 1, 1, contiguous, true) {}
+
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return selection.vars(); }
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_QSA"; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const auto n = selection.nb;
+        const auto kv = selection.n_kv;
+        auto * q = ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 16, n), 0, 2, 1, 3);
+        auto * k = ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 256, 2, kv), 0, 2, 1, 3);
+        auto * v = ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 256, 2, kv), 0, 2, 1, 3);
+        auto * sel = selection.build_graph(ctx);
+        sel->src[0] = ggml_fill(ctx, sel->src[0], 0.0f);
+        auto * mask = ggml_reshape_4d(ctx, sel, kv, n, 1, 1);
+        auto * dst = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/16, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(dst, 2051);
+        ggml_prec_set_acc(dst, GGML_PREC_F32);
+        return dst;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        selection.initialize_tensors(ctx);
+    }
+};
+
 // GGML_OP_CUSTOM: the internal op "ggml_internal_top_k_rows" (qwen4exp QSA), the inputs of test_top_k_mask,
 // the result is a list of cells per group of n_group rows or the mask of each row over its group's list
 struct test_top_k_rows : public test_top_k_mask {
@@ -1381,6 +1413,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
+    for (int n : {1, 4, 5, 8, 17, 32}) {
+        for (bool contiguous : {false, true}) {
+            test_cases.emplace_back(new test_flash_attn_qsa(n, contiguous));
+        }
+    }
+
     // Qwen4 Q8 decode: different visible rows per query and per sequence.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1},  1536, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 1536));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 33024, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false,  257));

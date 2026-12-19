@@ -5,6 +5,7 @@
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
+#include "fattn-rdna4.cuh"
 #include "quantize.cuh"
 #include "cpy.cuh"
 #include "mmdq-rdna4.cuh"
@@ -3811,6 +3812,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 #if defined(GGML_USE_HIP)
+    if (node->op == GGML_OP_TOP_K_MASK &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_TOP_K_MASK, GGML_OP_RESHAPE, GGML_OP_FLASH_ATTN_EXT }, { i + 2 }) &&
+            cgraph->nodes[i + 2]->src[3] == cgraph->nodes[i + 1] && cgraph->nodes[i + 1]->src[0] == node &&
+            ggml_cuda_try_fattn_qsa(*cuda_ctx, cgraph->nodes[i + 2], node)) {
+        return 2;
+    }
     const int dflash_conv_skip = ggml_cuda_try_dflash_conv(*cuda_ctx, cgraph, i);
     if (dflash_conv_skip) { return dflash_conv_skip; }
     const int prefill_gate_up_skip = ggml_cuda_try_prefill_gate_up(*cuda_ctx, cgraph, i);

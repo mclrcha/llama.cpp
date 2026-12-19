@@ -1155,7 +1155,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
         // Qwen4 verifies multiple draft positions against a shared quantized KV cache.
         const int qsa_limit = ggml_get_op_params_i32(dst, 4);
-        if (Q->ne[1] >= 3 && Q->ne[1] <= 4 && Q->ne[2] == 16 && K->ne[2] == 2 &&
+        if (Q->ne[1] >= 3 && (Q->ne[1] <= 4 || (Q->ne[1] <= 8 && n_kv >= 4096)) && Q->ne[2] == 16 && K->ne[2] == 2 &&
                 n_kv >= 512 && qsa_limit > 0 &&
                 ggml_cuda_flash_attn_ext_rdna4_dec_supported(device, dst)) {
             return BEST_FATTN_KERNEL_TILE;

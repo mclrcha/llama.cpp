@@ -1808,8 +1808,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
 
-            // greedy keeps temperature 1, sampling uses the target's
-            const float temp = sample ? dp.temp : 1.0f;
+            // Proposal probabilities also go to the rejection sampler. The target keeps its own temperature.
+            static const float draft_temp_scale = [] {
+                const char * value = std::getenv("LLAMA_DFLASH2_TEMP_SCALE");
+                if (!value) {
+                    return 1.0f;
+                }
+                char * end = nullptr;
+                const float scale = std::strtof(value, &end);
+                if (end == value || *end != '\0' || !std::isfinite(scale) || scale < 0.25f || scale > 4.0f) {
+                    LOG_WRN("%s: invalid LLAMA_DFLASH2_TEMP_SCALE, using 1.0\n", __func__);
+                    return 1.0f;
+                }
+                return scale;
+            }();
+            const float temp = sample ? dp.temp * draft_temp_scale : 1.0f;
 
             if (sample && dflash2_seed[seq_id] != dp.seed) {
                 dflash2_seed[seq_id] = dp.seed;

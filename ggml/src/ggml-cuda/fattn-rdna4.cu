@@ -1326,12 +1326,12 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
                 kernel = fattn_rdna4_dec_q8<NWD, false, true>;
             }
         }
+        const int max_visible = ggml_get_op_params_i32(dst, 4);
+        if (ne01 <= 8 && ne02 == 16 && gqa == 8 && K->ne[1] >= 32768 &&
+                max_visible > 0 && max_visible <= K->ne[1]/8) {
+            kernel = fattn_rdna4_dec_q8<NWD, false, false, true>;
+        }
         if constexpr (NWD == fattn_r4d::NW) {
-            const int max_visible = ggml_get_op_params_i32(dst, 4);
-            if (ne01 <= 4 && ne02 == 16 && gqa == 8 && K->ne[1] >= 32768 &&
-                    max_visible > 0 && max_visible <= K->ne[1]/8) {
-                kernel = fattn_rdna4_dec_q8<NWD, false, false, true>;
-            }
             const size_t head_bytes = ggml_row_size(K->type, fattn_r4d::D);
             if (ne01 == 5 && gqa == 6 && K->ne[2] == 4 && K->ne[1] >= 131072 &&
                     K->nb[2] == head_bytes && V->nb[2] == head_bytes &&

@@ -1956,7 +1956,7 @@ mul_mat_vec_q_mixed_rdna4(const void * up, const void * gate, const block_q8_1 *
 
 #if defined(GGML_USE_HIP)
 // Reuse activations across rows and unroll weight loads, as in the Vulkan matvec shaders.
-template <int n_tokens, int rows_per_wave>
+template <int n_tokens, int rows_per_wave, int vdr = n_tokens == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ>
 static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_rdna4_rows(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
                           float * __restrict__ dst, int ncols, int nrows, int stride_y, int block) {
     const int row = block * (4 * rows_per_wave) + threadIdx.y * rows_per_wave;
@@ -1965,7 +1965,6 @@ static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_rdna4_rows(const bl
     }
     const int lane = threadIdx.x;
     const int blocks_per_row = ncols / QK8_0;
-    constexpr int vdr = n_tokens == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ;
     constexpr int lanes_per_block = QI8_0 / vdr;
     float sum[n_tokens][rows_per_wave] = {{0.0f}};
 #pragma unroll 4
@@ -2001,11 +2000,11 @@ static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_rdna4_rows(const bl
     }
 }
 
-template <int n_tokens, int rows_per_wave = 2>
+template <int n_tokens, int rows_per_wave = 2, int vdr = n_tokens == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ>
 static __global__ void __launch_bounds__(128)
 mul_mat_vec_q8_0_q8_1_rdna4(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
                           float * __restrict__ dst, int ncols, int nrows, int stride_y) {
-    mul_mat_vec_q8_0_q8_1_rdna4_rows<n_tokens, rows_per_wave>(x, y, dst, ncols, nrows, stride_y, blockIdx.x);
+    mul_mat_vec_q8_0_q8_1_rdna4_rows<n_tokens, rows_per_wave, vdr>(x, y, dst, ncols, nrows, stride_y, blockIdx.x);
 }
 
 // Two projections of the same activation in one launch: the first blocks compute a, the others b.
@@ -2286,7 +2285,14 @@ void ggml_cuda_mul_mat_vec_q(
             const auto launch_rows = [&](auto rows) {
                 constexpr int rows_per_block = 4 * decltype(rows)::value;
                 const ggml_cuda_kernel_launch_params params(dim3((ne01 + rows_per_block - 1) / rows_per_block), dim3(32, 4), 0, stream);
-                ggml_cuda_kernel_launch(mul_mat_vec_q8_0_q8_1_rdna4<decltype(tokens)::value, decltype(rows)::value>, params,
+                auto kernel = mul_mat_vec_q8_0_q8_1_rdna4<decltype(tokens)::value, decltype(rows)::value>;
+                if constexpr (decltype(tokens)::value == 3 || decltype(tokens)::value == 4) {
+                    // Four packed dot products per lane shorten these Qwen4 projections on RDNA4.
+                    if ((ne00 == 256 && ne01 == 8192) || (ne00 == 2048 && ne01 == 12288)) {
+                        kernel = mul_mat_vec_q8_0_q8_1_rdna4<decltype(tokens)::value, decltype(rows)::value, 4>;
+                    }
+                }
+                ggml_cuda_kernel_launch(kernel, params,
                     static_cast<const block_q8_0 *>(src0->data), reinterpret_cast<const block_q8_1 *>(src1_q8_1_d),
                     static_cast<float *>(dst->data), int(ne00), int(ne01), int(ne10_padded / QK8_1));
             };

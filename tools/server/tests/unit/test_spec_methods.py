@@ -210,3 +210,47 @@ def test_spec_method(case: SpecCase):
     assert (
         accept_len >= case.min_accept_len
     ), f"{case.name}: accept length {accept_len:.3f} < {case.min_accept_len}"
+
+
+@pytest.mark.heavy
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "case", [c for c in selected_cases() if c.spec_type == "draft-mtp"], ids=lambda c: c.name
+)
+def test_mtp_fresh_prompt_on_reused_slot(case: SpecCase, monkeypatch):
+    """A fresh MTP prompt must not inherit the previous request's last hidden row."""
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+    server = make_server(case)
+
+    def generate_once(prompt: str):
+        res = server.make_request(
+            "POST",
+            "/completion",
+            data={
+                "id_slot": 0,
+                "prompt": prompt,
+                "temperature": 1.0,
+                "top_k": 20,
+                "top_p": 0.95,
+                "min_p": 0.0,
+                "seed": 40011,
+                "n_predict": N_PREDICT,
+                "cache_prompt": False,
+                "return_tokens": True,
+            },
+        )
+        assert res.status_code == 200
+        timings = res.body["timings"]
+        assert timings["cache_n"] == 0
+        assert timings["draft_n"] > 0
+        assert res.body["tokens"]
+        return res.body["tokens"], timings["draft_n"], timings["draft_n_accepted"]
+
+    try:
+        server.start(timeout_seconds=1800)
+        first = generate_once(PROMPTS[0])
+        assert generate_once(PROMPTS[0]) == first
+        generate_once(PROMPTS[1])
+        assert generate_once(PROMPTS[0]) == first
+    finally:
+        server.stop()

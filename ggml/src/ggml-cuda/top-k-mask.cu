@@ -353,6 +353,46 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Qwen4 decode selects 512 pools of four cells. One warp ranks a pick,
+// sharing the rank across its cells. Keep the stable order, including ties,
+// and leave masked entries in place as in top_k_rows_kernel.
+template <typename T>
+static __global__ void top_k_rows_512(const int32_t * picks, const float * score, const int32_t * blocks,
+                                      const int32_t * extra, T * dst, int n_pick, int n_kv) {
+    const int row = blockIdx.x;
+    const int k = blockIdx.y*4 + threadIdx.y;
+    const int lane = threadIdx.x;
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    picks += row*512;
+    const int p = picks[k];
+    int rank = 0;
+#pragma unroll
+    for (int j = 0; j < 512; j += 32) {
+        const int v = picks[j + lane];
+        rank += ggml_cuda_popc(ggml_cuda_ballot(v < p || (v == p && j + lane < k)));
+    }
+    auto emit = [&](int pos, int c) {
+        c = c >= 0 && c < n_kv ? c : -1;
+        if constexpr (std::is_same_v<T, int32_t>) {
+            dst[row*2304 + pos] = c;
+        } else {
+            dst[row*2304 + pos] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
+        }
+    };
+    if (lane < 4) {
+        const bool live = p >= 0 && p < n_pick && score[int64_t(row)*n_pick + p] > -INFINITY;
+        emit(rank*4 + lane, live ? blocks[4LL*p + lane] : -1);
+    }
+    // The last 256 slots hold up to three unpooled tokens, followed by padding.
+    if (k < 8) {
+        const int i = k*32 + lane;
+        emit(2048 + i, i < 3 ? extra[3*row + i] : -1);
+    }
+}
+#endif
+
 template <typename T>
 static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * top_k  = dst->src[0];
@@ -371,6 +411,20 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     GGML_ASSERT(dst->nb[0] == sizeof(T));
 
     const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (score && blocks && extra && n_res == 2304 && dst->ne[1] <= 64 && ggml_is_matrix(dst) &&
+            top_k->ne[0] == 512 && blocks->ne[0] == 4 && extra->ne[0] == 3 && score->ne[0] == n_pick &&
+            n_pick <= INT_MAX && ggml_is_contiguous(dst) && ggml_is_contiguous(top_k) &&
+            ggml_is_contiguous(blocks) && ggml_is_contiguous(score) && ggml_is_contiguous(extra) &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL) {
+        const ggml_cuda_kernel_launch_params lp(dim3(dst->ne[1], 128), dim3(32, 4), 0, ctx.stream());
+        ggml_cuda_kernel_launch(top_k_rows_512<T>, lp, (const int32_t *) top_k->data,
+                (const float *) score->data, (const int32_t *) blocks->data, (const int32_t *) extra->data,
+                (T *) dst->data, int(n_pick), n_kv);
+        return;
+    }
+#endif
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);

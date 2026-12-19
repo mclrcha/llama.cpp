@@ -4942,9 +4942,12 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end && !is_branch_point) {
+                        // A large image can span the normal end-of-prompt checkpoint offsets.
+                        // Save the state preceding the final text batch so a changed question
+                        // after the image can reuse the long text prefix on recurrent models.
+                        const bool before_media = input_tokens.has_mtmd && n_tokens_cur > 0 &&
+                                n_tokens_start >= n_batch && input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL;
+                        if (!is_user_start && !near_prompt_end && !is_branch_point && !before_media) {
                             do_checkpoint = false;
                         }
                     }

@@ -862,7 +862,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    const bool compact = pool_mask->type == GGML_TYPE_I32;
+    if (compact) {
+        GGML_ASSERT(by_order && ubatch->n_seqs_unq == 1 && !sel_mask && !cache_only);
+        GGML_ASSERT(ggml_nelements(pool_mask) == (int64_t) n_pool + 1);
+    } else {
+        GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    }
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -1060,7 +1066,19 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
-    if (pool_mask->type == GGML_TYPE_F16) {
+    if (compact) {
+        // With monotone ranks each pool becomes visible once. Encode that
+        // first query and expand it on device using the causal mask kernel.
+        GGML_ASSERT(std::is_sorted(rank.begin(), rank.end()));
+        auto * first = static_cast<int32_t *>(pool_mask->data);
+        uint32_t prev = 0;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const uint32_t visible = std::min(n_pool_real, uint32_t((rank[i] + 1)/kpool));
+            std::fill(first + prev, first + visible, int32_t(i));
+            prev = visible;
+        }
+        std::fill(first + prev, first + n_pool + 1, int32_t(n_tokens));
+    } else if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
         fill_mask((float *) pool_mask->data);

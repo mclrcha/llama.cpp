@@ -1581,6 +1581,8 @@ struct llm_graph_context {
     // hybrid
     //
 
+    ggml_tensor * build_causal_mask(int64_t columns, ggml_tensor * & first) const;
+
     llm_graph_input_mem_hybrid * build_inp_mem_hybrid() const;
     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 

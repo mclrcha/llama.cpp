@@ -4512,6 +4512,22 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
     );
 }
 
+ggml_tensor * llm_graph_context::build_causal_mask(int64_t columns, ggml_tensor * & first) const {
+    auto backend = ggml_backend_sched_get_backend(sched, 0);
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto fun = reinterpret_cast<ggml_custom_op_t>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_causal_mask_first_query"));
+    if (!fun) {
+        return nullptr;
+    }
+    first = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, columns + 1);
+    ggml_set_input(first);
+    ggml_set_name(first, "attn_first_query");
+    auto * raw = ggml_custom_4d(ctx0, GGML_TYPE_F16, columns, n_tokens, 1, 1, &first, 1, fun, 1, nullptr);
+    ggml_set_name(raw, "attn_causal_mask");
+    ggml_backend_sched_set_tensor_backend(sched, raw, backend);
+    return raw;
+}
+
 llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
@@ -4525,18 +4541,9 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     }();
     if (n_tokens >= min_queries && n_tokens <= 65535 && cparams.causal_attn && cparams.flash_attn && !hparams.use_alibi &&
         hparams.swa_type == LLAMA_SWA_TYPE_NONE && !inp_attn->self_attn_mask.rows && compact_mask_queries(ubatch)) {
-        auto backend = ggml_backend_sched_get_backend(sched, 0);
-        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        auto fun = reinterpret_cast<ggml_custom_op_t>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_causal_mask_first_query"));
-        if (fun) {
-            auto & mask = inp_attn->self_attn_mask;
-            mask.first_query = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, mask.raw->ne[0] + 1);
-            ggml_set_input(mask.first_query);
-            ggml_set_name(mask.first_query, "attn_first_query");
-            mask.raw = ggml_custom_4d(ctx0, GGML_TYPE_F16, mask.first_query->ne[0] - 1, n_tokens, 1, 1,
-                    &mask.first_query, 1, fun, 1, nullptr);
-            ggml_set_name(mask.raw, "attn_causal_mask");
-            ggml_backend_sched_set_tensor_backend(sched, mask.raw, backend);
+        auto & mask = inp_attn->self_attn_mask;
+        if (auto * raw = build_causal_mask(mask.raw->ne[0], mask.first_query)) {
+            mask.raw = raw;
         }
     }
 

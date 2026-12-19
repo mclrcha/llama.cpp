@@ -4180,7 +4180,13 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // MTP uses pending hidden states and id_last. Only materialize the full
+                        // history for other drafters (including mixed chains) or its debug log.
+                        const auto & types = params_base.speculative.types;
+                        if (types.size() != 1 || types.front() != COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                                common_log_get_verbosity_thold() >= LOG_LEVEL_DEBUG) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 

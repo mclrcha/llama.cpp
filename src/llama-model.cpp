@@ -2221,6 +2221,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    // Validate the proposal scatter destinations once before any graph runs.
+    if (arch == LLM_ARCH_QWEN4EXP && d2t) {
+        std::vector<int64_t> ids(d2t->ne[0]);
+        ggml_backend_tensor_get(d2t, ids.data(), 0, ids.size()*sizeof(int64_t));
+        std::vector<bool> seen(vocab.n_tokens(), false);
+        for (const int64_t id : ids) {
+            if (id < 0 || id >= int64_t(seen.size()) || seen[id]) {
+                throw std::runtime_error("Qwen4 MTP d2t contains an invalid or duplicate token ID");
+            }
+            seen[id] = true;
+        }
+    }
+
     load_tensors_hadamard();
 
     return true;

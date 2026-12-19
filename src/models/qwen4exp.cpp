@@ -684,11 +684,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     if (n_outputs == 0 && cparams.embeddings_nextn_masked && !cparams.embeddings && !cparams.training) {
-        // Catch-up only populates the draft cache. Attention already expanded the K/V writes.
-        // Keep the QSA input tensors allocated when the indexer is present.
-        if (inp_kpool) {
-            ggml_build_forward_expand(gf, cur);
-        }
+        // Attention updates the KV cache and indexer; the FFN has no persistent state.
+        ggml_build_forward_expand(gf, cur);
         return;
     }
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);

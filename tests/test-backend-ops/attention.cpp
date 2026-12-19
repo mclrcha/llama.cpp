@@ -1296,6 +1296,9 @@ struct test_flash_attn_ext_uniform_attention : public test_flash_attn_ext_causal
 static void add_qwen_kv_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (!perf) {
         cases.emplace_back(new test_flash_attn_ext_uniform_attention());
+        // Qwen4 prefill on the far side of the sparse-tile threshold (GQA 8, D256).
+        cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 33024, 17, true, false, 0, 0,
+            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 2048));
         // A 64-column group boundary cuts through a head, and the last group is partial.
         cases.emplace_back(new test_flash_attn_ext_causal(256, 256, 4, {6, 1}, 32768, 17, true, false, 0, 0,
             GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));

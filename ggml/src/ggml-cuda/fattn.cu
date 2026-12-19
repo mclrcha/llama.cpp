@@ -1130,6 +1130,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     if (tile_kernel != BEST_FATTN_KERNEL_NONE &&
             gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
             ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
+        // A Qwen4 prefill reuses K/V across many queries. On RDNA4 the D256 kernel
+        // is faster than building a separate sparse row list for every query.
+        if (Q->ne[1] > 8 && Q->ne[2] == 16 && K->ne[2] == 2 &&
+                K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                ggml_cuda_flash_attn_ext_rdna4_supported(device, dst)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         return BEST_FATTN_KERNEL_TILE;
     }
 #endif // GGML_USE_HIP

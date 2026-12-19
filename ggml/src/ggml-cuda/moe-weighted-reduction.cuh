@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // sum over the used experts of experts[row, col] * scale[row] * weights[row], rows first_row..first_row+n_expert_used-1;
 // shared by the reduction kernel and fused consumers so that both round the same way

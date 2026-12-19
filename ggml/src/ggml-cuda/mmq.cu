@@ -1,8 +1,10 @@
-#include "common.cuh"
-#include "mmq.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+#include <climits>
 #include <cstdint>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -27,6 +29,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_Q8_0:
             mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_TQ1_0:
+            mul_mat_q_case<GGML_TYPE_TQ1_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_TQ2_0:
+            mul_mat_q_case<GGML_TYPE_TQ2_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
 // -----------------------------------------------------------------------
         case GGML_TYPE_Q2_K:
@@ -222,7 +230,7 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * silu_gate, const ggml_tensor * silu_up,
         const void * src1_q8_1_pre) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-    GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
@@ -267,7 +275,7 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
     const char  * src0_d = (const char  *) src0->data;
-    float       *  dst_d = (float       *)  dst->data;
+    void        *  dst_d =                  dst->data;
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
     for (const ggml_tensor * t : { src0, gate }) {
@@ -310,6 +318,10 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            if (cc == GGML_CUDA_CC_BLACKWELL && !fallback && ncols_opt <= 16 &&
+                    (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
+                ncols_opt = ncols_opt <= 8 ? 16 : 32;
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
@@ -394,7 +406,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) (src1_q8_1_pre ? src1_q8_1_pre : src1_q8_1.ptr), nullptr, nullptr, dst_d,
+            src0_d, src0->type, (const int *) (src1_q8_1_pre ? src1_q8_1_pre : src1_q8_1.ptr), nullptr, nullptr, dst_d, dst->type,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
@@ -423,7 +435,7 @@ void ggml_cuda_mul_mat_q(
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
 
     // tile_spec: one tile per J_best seam of the compact columns, then at most one extra tile per expert, see mmid.cu
-    const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
+    const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
 
     ggml_cuda_pool_alloc<int32_t>                   ids_src1(ctx.pool());
     ggml_cuda_pool_alloc<int32_t>                   ids_dst(ctx.pool());
@@ -480,7 +492,7 @@ void ggml_cuda_mul_mat_q(
 
     if (!ids_cached) {
         ggml_cuda_launch_mm_ids_helper(ids, ids_src1_d, ids_dst_d, tile_spec_d,
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -530,7 +542,7 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1_d, ids_dst_d, tile_spec_d, dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1_d, ids_dst_d, tile_spec_d, dst_d, dst->type,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
@@ -547,7 +559,8 @@ void ggml_cuda_mul_mat_q(
     args.rows_inner = rows_inner && GGML_CUDA_CC_IS_RDNA4(cc);
 
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_sorted(ctx.pool());
-    if (nonnegative_ids && args.rows_inner && ne02 <= 1024 && !ggml_cuda_mmq_get_stream_k(src0->type, J_best, fallback, cc, prec_src1)) {
+    if (nonnegative_ids && args.rows_inner && ne02 <= 1024 && !ggml_cuda_mm_ids_tiles_by_col(ne02, ne_get_rows, J_best) &&
+            !ggml_cuda_mmq_get_stream_k(src0->type, J_best, fallback, cc, prec_src1)) {
         const int nseams = (ne_get_rows + J_best - 1) / J_best;
         mmq_ids_sort_tiles<<<1, 1024, 0, stream>>>(tile_spec_d, nseams, (int) ne02, J_best, tile_spec_sorted.alloc(ntj), ntj);
         CUDA_CHECK(cudaGetLastError());
@@ -592,6 +605,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
             mmq_supported = true;
+            break;
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0:
+            // MMQ configs exist for NVIDIA only.
+            mmq_supported = !GGML_CUDA_CC_IS_AMD(cc);
             break;
         default:
             mmq_supported = false;

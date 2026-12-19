@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-math.cuh"
+#include "common-context.cuh"
 
 #if defined(GGML_USE_HIP)
 // MoE router (256 experts, 2048 inputs, f32) plus the shared expert gate (row 256) for up to 4 tokens: one block of 128

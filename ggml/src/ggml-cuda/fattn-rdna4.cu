@@ -1354,7 +1354,8 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
     CUDA_CHECK(cudaGetLastError());
 
     if (pb > 1) {
-        flash_attn_combine_results<fattn_r4d::D><<<dim3(ne01, ne02, ne03), fattn_r4d::D, pb*sizeof(float2), stream>>>(
+        const ggml_cuda_kernel_launch_params params(dim3(ne01, ne02, ne03), fattn_r4d::D, pb*sizeof(float2), stream);
+        launch_fattn_combine_results<fattn_r4d::D>(params,
             dst_tmp.ptr, dst_meta.ptr, (float *) dst->data, pb);
         CUDA_CHECK(cudaGetLastError());
     }

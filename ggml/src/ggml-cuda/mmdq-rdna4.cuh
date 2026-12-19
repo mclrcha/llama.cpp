@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Dense K-quant / IQ4_XS x f32 matrix multiplication for RDNA4 batches that use dequantization + hipBLAS instead of MMQ
 // (GGML_HIP_BLAS_TYPES): the weights are dequantized to f16 inside the kernel (GGML_HIP_MMDQ=0 uses hipBLAS).

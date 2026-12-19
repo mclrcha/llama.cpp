@@ -717,12 +717,24 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
     // K^T into region 1 (Q is no longer needed), with the Kt^T store to global.
     half * KT = (half *) (out + off_KT);
     const float gC = sgam[C - 1];
+    // Apply decay to the original f32 keys to avoid rounding them twice.
+#pragma unroll 8
+    for (int e = tid; e < C*D; e += 256) {
+        const int t = e / D, i = e % D;
+        const int64_t tt = t0 + t;
+        const float k0 = tt < n_tokens ? k[iq3*sq3 + tt*sq2 + iq1*sq1 + i] : 0.0f;
+        sQ[t*LK + i] = __float2half(expf(sb[C - 1] - sb[t])*k0);
+    }
+    __syncthreads();
+#pragma unroll 8
+    for (int e = tid; e < C*D; e += 256) {
+        KT[e] = sQ[(e % C)*LK + e / C];
+    }
+    __syncthreads();
 #pragma unroll 8
     for (int e = tid; e < C*D; e += 256) {
         const int i = e / C, t = e % C;
-        const half kv = sK[t*LK + i];
-        sKT[i*LT + t] = kv;
-        KT[i*C + t] = __float2half(expf(sb[C - 1] - sb[t]) * __half2float(kv));
+        sKT[i*LT + t] = sK[t*LK + i];
     }
     __syncthreads();
     // V^T into region 0 (K is no longer needed); T diag(beta gamma) and T diag(beta) into region 2 (A is no longer needed).
@@ -740,10 +752,10 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
         if (similarity && use_similarity) {
             const float xbeta = xs[m] * sbeta[col];
             sT1[t*LT + col] = __float2half(xbeta * sgam[t]);
-            sT2[t*LT + col] = __float2half(t == col ? xbeta : xbeta * sratio[t] * sratio[C + col]);
+            sT2[t*LT + col] = __float2half(t == col ? 0.0f : xbeta * sratio[t] * sratio[C + col]);
         } else {
             sT1[t*LT + col] = __float2half(xs[m] * sbeta[col] * sgam[col]);
-            sT2[t*LT + col] = __float2half(xs[m] * sbeta[col]);
+            sT2[t*LT + col] = __float2half(t == col ? 0.0f : xs[m] * sbeta[col]);
         }
     }
     __syncthreads();
@@ -771,6 +783,15 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
         }
         const int n = 16*nb + tile_D::get_j(0);
         if (is_v) {
+            // The unit diagonal dominates U0. Accumulate beta*V without rounding both operands to f16.
+#pragma unroll
+            for (int l = 0; l < tile_D::ne; ++l) {
+                const int t = 16*tb + tile_D::get_i(l);
+                const int64_t tt = t0 + t;
+                if (tt < n_tokens) {
+                    acc.x[l] += sbeta[t]*v[seq*sv3 + tt*sv2 + h*sv1 + n];
+                }
+            }
             // 8 consecutive t per lane.
             float4 * dst4 = (float4 *) (U0T + n*C + 16*tb + tile_D::get_i(0));
             dst4[0] = make_float4(acc.x[0], acc.x[1], acc.x[2], acc.x[3]);
@@ -938,6 +959,16 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
             }
         }
 
+        // Carry the low part of U into the state shared by subsequent chunks.
+        tile_AB UB_lo[C/16];
+#pragma unroll
+        for (int sb = 0; sb < C/16; ++sb) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float2 hi = __half22float2(UB[sb].x[l]);
+                UB_lo[sb].x[l] = make_half2(U[sb].x[2*l] - hi.x, U[sb].x[2*l + 1] - hi.y);
+            }
+        }
         // S' = gamma_C S + Kt^T U
 #pragma unroll
         for (int b = 0; b < D/16; ++b) {
@@ -947,7 +978,9 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
             }
 #pragma unroll
             for (int sb = 0; sb < C/16; ++sb) {
-                mma(S[b], load_A(KT, C, 16*b, 16*sb), UB[sb]);
+                const tile_AB kt = load_A(KT, C, 16*b, 16*sb);
+                mma(S[b], kt, UB[sb]);
+                mma(S[b], kt, UB_lo[sb]);
             }
         }
     }
@@ -1244,6 +1277,38 @@ static void ggml_cuda_op_gated_delta_net_t(
         state_slot_stride = cache->slot_stride;
     }
 
+    const ggml_tensor * src_pend  = dst->src[6];
+
+    gdn_replay_args rep = {};
+    if (src_pend) {
+        const ggml_tensor * src_pv  = dst->src[7];
+        const ggml_tensor * src_pgb = dst->src[8];
+
+        GGML_ASSERT(K == 1);
+        rep.pk     = (const float *) src_pend->data;
+        rep.pv     = (const float *) src_pv->data;
+        rep.pgb    = (const float *) src_pgb->data;
+        rep.n_rep  = (const int32_t *) dst->src[9]->data;
+        rep.sk1    = src_pend->nb[1] / sizeof(float);
+        rep.sk2    = src_pend->nb[2] / sizeof(float);
+        rep.sk3    = src_pend->nb[3] / sizeof(float);
+        rep.sv1    = src_pv->nb[1] / sizeof(float);
+        rep.sv2    = src_pv->nb[2] / sizeof(float);
+        rep.sv3    = src_pv->nb[3] / sizeof(float);
+        rep.sg1    = src_pgb->nb[1] / sizeof(float);
+        rep.sg2    = src_pgb->nb[2] / sizeof(float);
+        rep.sg3    = src_pgb->nb[3] / sizeof(float);
+        rep.n_pend = ggml_get_op_params_i32(dst, 1);
+        rep.keep   = ggml_get_op_params_i32(dst, 2) != 0;
+        if (cache != nullptr) {
+            for (int i = 0; i < 4; ++i) {
+                rep.st[i]  = cache->in_dst[i];
+                rep.st2[i] = cache->in_nb2[i];
+                rep.st3[i] = cache->in_nb3[i];
+            }
+        }
+    }
+
 #if defined(GGML_USE_HIP)
     if (!dst->src[6] && ctx.gdn_journal && ctx.gdn_journal->recording) {
         const auto entry = ctx.gdn_journal->entries.find(dst);
@@ -1269,7 +1334,10 @@ static void ggml_cuda_op_gated_delta_net_t(
         // With snapshots (speculative decoding keeps the last K states) the chunks stop at a chunk boundary before the last
         // K tokens and the recurrent kernel finishes the tail from the intermediate state.
         const int64_t T1 = keep_rs ? ((n_tokens - K) / gdn_chunk::C) * gdn_chunk::C : n_tokens;
-        if (!pro && !dst->src[6] && chunked && !kda && (!keep_rs || (n_seqs == 1 && T1 >= gdn_chunk::C)) && !state_indices && S_v == gdn_chunk::D &&
+        // In replay mode, materialize the accepted prefix once before the parallel scan.
+        // Verification needs deferred updates and must stay on the recurrent kernel.
+        const bool can_replay = !rep.keep && !rep.st[0];
+        if (!pro && (!src_pend || can_replay) && chunked && !kda && (!keep_rs || (n_seqs == 1 && T1 >= gdn_chunk::C)) && !state_indices && S_v == gdn_chunk::D &&
                 n_tokens >= 256 && GGML_CUDA_CC_IS_RDNA4(cc)) {
             const int n_chunks = int((T1 + gdn_chunk::C - 1) / gdn_chunk::C);
             ggml_cuda_pool_alloc<char> scratch(ctx.pool(), size_t(n_seqs)*H*n_chunks*gdn_chunk::stride);
@@ -1302,7 +1370,18 @@ static void ggml_cuda_op_gated_delta_net_t(
             }
     #undef GGML_GDN_PREPARE
             CUDA_CHECK(cudaGetLastError());
-            gated_delta_net_chunk_scan<<<dim3(H, gdn_chunk::D/16, n_seqs), 32, 0, stream>>>(scratch.get(), s_d, dst_d,
+            ggml_cuda_pool_alloc<float> replayed(ctx.pool());
+            if (src_pend) {
+                replayed.alloc(size_t(S_v)*S_v*H*n_seqs);
+                gdn_replay_args rep_only = rep;
+                rep_only.keep = true;
+                launch_gated_delta_net<T, false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, replayed.get(),
+                    S_v, H, 0, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale,
+                    state_slot_stride, K, stream, nullptr, 0, rep_only);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            gated_delta_net_chunk_scan<<<dim3(H, gdn_chunk::D/16, n_seqs), 32, 0, stream>>>(
+                scratch.get(), src_pend ? replayed.get() : s_d, dst_d,
                 keep_rs ? mid_state.get() : state_d, H, T1, n_chunks, scale, growth_flag.get(), q_d, k_d, v_d, g_d, b_d,
                 sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic);
             CUDA_CHECK(cudaGetLastError());
@@ -1316,38 +1395,6 @@ static void ggml_cuda_op_gated_delta_net_t(
         }
     }
 #endif
-
-    const ggml_tensor * src_pend  = dst->src[6];
-
-    gdn_replay_args rep = {};
-    if (src_pend) {
-        const ggml_tensor * src_pv  = dst->src[7];
-        const ggml_tensor * src_pgb = dst->src[8];
-
-        GGML_ASSERT(K == 1);
-        rep.pk     = (const float *) src_pend->data;
-        rep.pv     = (const float *) src_pv->data;
-        rep.pgb    = (const float *) src_pgb->data;
-        rep.n_rep  = (const int32_t *) dst->src[9]->data;
-        rep.sk1    = src_pend->nb[1] / sizeof(float);
-        rep.sk2    = src_pend->nb[2] / sizeof(float);
-        rep.sk3    = src_pend->nb[3] / sizeof(float);
-        rep.sv1    = src_pv->nb[1] / sizeof(float);
-        rep.sv2    = src_pv->nb[2] / sizeof(float);
-        rep.sv3    = src_pv->nb[3] / sizeof(float);
-        rep.sg1    = src_pgb->nb[1] / sizeof(float);
-        rep.sg2    = src_pgb->nb[2] / sizeof(float);
-        rep.sg3    = src_pgb->nb[3] / sizeof(float);
-        rep.n_pend = ggml_get_op_params_i32(dst, 1);
-        rep.keep   = ggml_get_op_params_i32(dst, 2) != 0;
-        if (cache != nullptr) {
-            for (int i = 0; i < 4; ++i) {
-                rep.st[i]  = cache->in_dst[i];
-                rep.st2[i] = cache->in_nb2[i];
-                rep.st3[i] = cache->in_nb3[i];
-            }
-        }
-    }
 
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
     launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \

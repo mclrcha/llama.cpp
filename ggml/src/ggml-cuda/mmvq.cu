@@ -2282,7 +2282,12 @@ void ggml_cuda_mul_mat_vec_q(
             const char * value = std::getenv("GGML_HIP_Q8_BATCH_ROW1");
             return !value || std::atoi(value) != 0;
         }();
-        const bool single_row = hc_down || (batch_row1 && ne11 >= 2 && ne00 == 2048 && ne01 >= 4096 && ne01 <= 8192);
+        // A four-token Qwen4 verification block benefits from more waves on these
+        // projections. Keep the same dot width and reduction order within a row.
+        const bool verify_row1 = ne11 == 4 && ((ne00 == 256 && ne01 == 8192) ||
+                                               (ne00 == 2048 && (ne01 == 512 || ne01 == 12288)));
+        const bool single_row = hc_down || (batch_row1 && (verify_row1 ||
+                (ne11 >= 2 && ne00 == 2048 && ne01 >= 4096 && ne01 <= 8192)));
         const auto launch = [&](auto tokens) {
             const auto launch_rows = [&](auto rows) {
                 constexpr int rows_per_block = 4 * decltype(rows)::value;

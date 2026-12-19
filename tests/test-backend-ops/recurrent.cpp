@@ -673,6 +673,9 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     // Prefill sized to exercise chunked kernels that support replay.
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
+    // RDNA4 chunk boundary, including one sequence with no pending tokens.
+    test_cases.emplace_back(new test_gated_delta_net_replay(4, 128,  255, 2, 1, false, 4, false));
+    test_cases.emplace_back(new test_gated_delta_net_replay(4, 128,  256, 2, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));

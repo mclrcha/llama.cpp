@@ -969,6 +969,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
 
     // Q8_0 decode: partial row groups and the short-row dispatch boundary.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 4, 8192, {1, 1}, {1, 1}));
     for (int64_t m : {48, 511, 512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 4, 5120, {1, 1}, {1, 1}));
     }

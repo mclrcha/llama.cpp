@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
@@ -101,6 +102,44 @@ static __global__ void dsv4_hc_comb_f32(
         }
     }
 }
+
+#if defined(GGML_USE_HIP)
+// Four contiguous streams, one block per stream and token. Keep the 1024-thread RMS reduction order
+// while writing both the residual (used again by HC_POST) and the input to the down projection.
+static __global__ void hc_post_rms_rdna4(
+        const float * x, const float * residual, const float * post, const float * weight, float * dst, float * norm,
+        const int64_t sp1, const float gate_out, const float eps) {
+    const int row = blockIdx.x;
+    const int it = row/4;
+    const int i = threadIdx.x;
+    const int64_t base = int64_t(row)*2048 + i;
+    const int col = (row%4)*2048 + i;
+    const float p = gate_out * (1.0f / (1.0f + expf(-post[it*sp1 + row%4])));
+    float a = x[int64_t(it)*2048 + i] * p;
+    float b = x[int64_t(it)*2048 + i + 1024] * p;
+    a += residual[base];
+    b += residual[base + 1024];
+    dst[base] = a;
+    dst[base + 1024] = b;
+    __shared__ float sums[32];
+    // The scalar norm loop rounds the first square before adding the second one.
+    const float squares = fmaf(b, b, a*a);
+    const float sum = block_reduce<block_reduce_method::SUM, 1024>(squares, sums);
+    const float scale = rsqrtf(sum / 2048.0f + eps);
+    norm[base] = scale * a * weight[col];
+    norm[base + 1024] = scale * b * weight[col + 1024];
+}
+
+void ggml_cuda_op_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul) {
+    const ggml_tensor * post = dst->src[2]->src[0]->src[0];
+    const ggml_tensor * norm = mul->src[0];
+    const ggml_cuda_kernel_launch_params params(dim3(dst->ne[2]*4), dim3(1024), 0, ctx.stream());
+    ggml_cuda_kernel_launch(hc_post_rms_rdna4, params,
+            (const float *) dst->src[0]->data, (const float *) dst->src[1]->data, (const float *) post->data,
+            (const float *) mul->src[1]->data, (float *) dst->data, (float *) mul->data,
+            int64_t(post->nb[1]/sizeof(float)), ggml_get_op_params_f32(dst->src[2], 0), ggml_get_op_params_f32(norm, 0));
+}
+#endif
 
 // affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
 template <bool gated, bool affine, typename T>

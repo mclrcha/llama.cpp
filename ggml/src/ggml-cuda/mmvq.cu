@@ -2273,14 +2273,16 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
     // Eight rows per block need enough rows to keep the 64 CUs on R9700 occupied.
+    // Qwen4 HC down + injection: use one row per wave for these 260 long rows.
+    const bool hc_down = ne00 == 8192 && ne01 == 260 && ne11 == 4;
     if (dst->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && src0->type == GGML_TYPE_Q8_0 &&
             !ids && !fusion && ne11 >= 1 && ne11 <= 8 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
-            ne00 <= (ne11 == 1 ? 2048 : 8192) && ne01 >= 512 && ne01 <= 32768 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+            ne00 <= (ne11 == 1 ? 2048 : 8192) && (ne01 >= 512 || hc_down) && ne01 <= 32768 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
         static const bool batch_row1 = [] {
             const char * value = std::getenv("GGML_HIP_Q8_BATCH_ROW1");
             return !value || std::atoi(value) != 0;
         }();
-        const bool single_row = batch_row1 && ne11 >= 2 && ne00 == 2048 && ne01 >= 4096 && ne01 <= 8192;
+        const bool single_row = hc_down || (batch_row1 && ne11 >= 2 && ne00 == 2048 && ne01 >= 4096 && ne01 <= 8192);
         const auto launch = [&](auto tokens) {
             const auto launch_rows = [&](auto rows) {
                 constexpr int rows_per_block = 4 * decltype(rows)::value;

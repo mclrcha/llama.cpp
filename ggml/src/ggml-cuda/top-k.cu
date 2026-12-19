@@ -289,13 +289,47 @@ static __global__ void top_k_radix_select(
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ int histogram[NBINS];
-
     int count = 0;
+#if defined(GGML_USE_HIP) && defined(RDNA4)
+#pragma unroll 8
+#endif
     for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
         count += block_histograms[offset + tid];
     }
+#if defined(GGML_USE_HIP) && defined(RDNA4)
+    // Each lane counts the bins above it. At each butterfly step, the lower half of a group
+    // adds the total of its upper half. Only the bin containing the requested rank writes the state.
+    static_assert(BLOCK_SIZE == NBINS && BLOCK_SIZE % WARP_SIZE == 0);
+    constexpr int nw = BLOCK_SIZE/WARP_SIZE;
+    __shared__ int totals[nw];
+    const int wave = tid/WARP_SIZE;
+    const int lane = tid%WARP_SIZE;
+    top_k_radix_state state = states[row];
+    int total = count;
+    int greater = 0;
+#pragma unroll
+    for (int bit = 1; bit < WARP_SIZE; bit *= 2) {
+        const int other = ggml_cuda_shfl_xor(total, bit);
+        greater += (lane & bit) ? 0 : other;
+        total += other;
+    }
+    if (lane == 0) {
+        totals[wave] = total;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int w = 1; w < nw; ++w) {
+        greater += wave < w ? totals[w] : 0;
+    }
+    if (greater < state.rank && state.rank <= greater + count) {
+        state.rank -= greater;
+        state.prefix |= uint32_t(tid) << shift;
+        state.prefix_mask |= uint32_t(NBINS - 1) << shift;
+        states[row] = state;
+    }
+#else
+    __shared__ int histogram[NBINS];
     histogram[tid] = count;
     __syncthreads();
 
@@ -309,6 +343,7 @@ static __global__ void top_k_radix_select(
         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
         states[row] = state;
     }
+#endif
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>

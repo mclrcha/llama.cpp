@@ -118,6 +118,59 @@ static __global__ void fattn_rdna4_kv_bounds_init(int2 * __restrict__ KV_bounds,
     }
 }
 
+// Sparse prefill. Four lanes test one 32-row KV tile against all 16 queries sharing the tile.
+// Only an exact -inf in every mask entry allows a tile to be skipped, regardless of the sparsity hint.
+static __global__ void fattn_r4_mark_tiles(const char * mask, uint8_t * live, const int ne01, const int steps,
+        const int nb31, const int64_t nb33) {
+#ifdef FATTN_RDNA4_AVAILABLE
+    const int tile = blockIdx.y;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int step = (blockIdx.x*blockDim.x + threadIdx.x)/4;
+    uint32_t bits = 0;
+    if (step < steps) {
+        const int end = min(tile*16 + 16, ne01);
+#pragma unroll 4
+        for (int q = tile*16; q < end; ++q) {
+            const char * row = mask + blockIdx.z*nb33 + int64_t(q)*nb31;
+            const uint4 v = ((const uint4 *) row)[4*step + lane%4];
+            constexpr uint32_t drop = 0xfc00fc00u;
+            bits |= (v.x ^ drop) | (v.y ^ drop) | (v.z ^ drop) | (v.w ^ drop);
+        }
+    }
+    const uint32_t ballot = __builtin_amdgcn_ballot_w32(bits != 0);
+    if (step < steps && lane%4 == 0) {
+        live[(size_t(blockIdx.z)*gridDim.y + tile)*steps + step] = (ballot >> lane) & 15;
+    }
+#else
+    GGML_UNUSED_VARS(mask, live, ne01, steps, nb31, nb33);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// One wave per query tile produces the ordered list, shared across all heads. The final entry is its length.
+static __global__ void fattn_r4_pack_tiles(const uint8_t * flags, int * lists, const int steps) {
+#ifdef FATTN_RDNA4_AVAILABLE
+    const uint8_t * live = flags + size_t(blockIdx.x)*steps;
+    int * list = lists + size_t(blockIdx.x)*(steps + 1);
+    const int lane = threadIdx.x;
+    int count = 0;
+    for (int i = 0; i < steps; i += WARP_SIZE) {
+        const bool keep = i + lane < steps && live[i + lane] != 0;
+        const uint32_t ballot = __builtin_amdgcn_ballot_w32(keep);
+        if (keep) {
+            list[count + __popc(ballot & ((1u << lane) - 1))] = (i + lane)*fattn_r4::BC;
+        }
+        count += __popc(ballot);
+    }
+    if (lane == 0) {
+        list[steps] = count*fattn_r4::BC;
+    }
+#else
+    GGML_UNUSED_VARS(flags, lists, steps);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // 8 values of a q8_0 block with scale d, same arithmetic as flash_attn_tile_load_tile_q8_0.
 static __device__ __forceinline__ void fattn_r4d_dequant8(const int2 q, const half d, half2 * v) {
     const half2 d2 = __half2half2(d);
@@ -129,7 +182,7 @@ static __device__ __forceinline__ void fattn_r4d_dequant8(const int2 q, const ha
     v[3] = __hmul2(make_half2(b.z, b.w), d2);
 }
 
-template <int NW, bool use_mask, bool q8, int V_MODE = 0, bool reuse_lds = false, bool wave_phases = false>
+template <int NW, bool use_mask, bool q8, int V_MODE = 0, bool reuse_lds = false, bool wave_phases = false, bool sparse = false>
 __launch_bounds__(NW*WARP_SIZE, 1)
 static __global__ void fattn_rdna4_d256(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
@@ -138,7 +191,7 @@ static __global__ void fattn_rdna4_d256(
         const int nb01, const int nb02, const int64_t nb03,
         const int nb11, const int nb12, const int64_t nb13,
         const int nb21, const int nb22, const int64_t nb23,
-        const int nb31, const int64_t nb33, const int hp_log2, const int grid_mode) {
+        const int nb31, const int64_t nb33, const int hp_log2, const int grid_mode, const int * __restrict__ lists) {
 #ifdef FATTN_RDNA4_AVAILABLE
     using namespace fattn_r4;
     typedef fattn_r4_half8  half8;
@@ -200,11 +253,17 @@ static __global__ void fattn_rdna4_d256(
     // KV rows [0, kv_end) are processed, the mask is added for rows >= kv_nm.
     int kv_end = ne11;
     int kv_nm  = 0;
-    if (use_mask) {
+    const int * list = nullptr;
+    if constexpr (sparse) {
+        list = lists + (size_t(seq)*gridDim.x + tile)*(ne11/BC + 1);
+        kv_end = list[ne11/BC];
+    } else if (use_mask) {
         const int2 b = KV_bounds[seq*gridDim.x + tile];
         kv_end = min(b.x*KV_MAX_STEP, ne11);
         kv_nm  = min(b.y*KV_MAX_STEP, kv_end);
     }
+
+    auto kv_offset = [&](int pos) { return sparse ? list[pos/BC] : pos; };
 
     // Register staging of the next K/V tile.
     // K: 32/NW chunks of 16 bytes per thread, rows tid/32 + NW i, head dims [8 (tid%32), 8 (tid%32) + 8).
@@ -365,7 +424,7 @@ static __global__ void fattn_rdna4_d256(
         const int4 mcur = st.m;
         if constexpr (!reuse_lds) {
             if ((!wave_phases || w >= NW/2) && kv0 + BC < kv_end) {
-                load_tile(st, kv0 + BC, with_mask);
+                load_tile(st, kv_offset(kv0 + BC), with_mask);
             }
         }
 
@@ -411,7 +470,7 @@ static __global__ void fattn_rdna4_d256(
         }
         if constexpr (reuse_lds || wave_phases) {
             if ((reuse_lds || w < NW/2) && kv0 + BC < kv_end) {
-                load_tile(st, kv0 + BC, with_mask);
+                load_tile(st, kv_offset(kv0 + BC), with_mask);
             }
         }
         if constexpr (M) {
@@ -519,7 +578,7 @@ static __global__ void fattn_rdna4_d256(
         if (kv_nm > 0) {
             load_tile(sa, 0, no_mask);
         } else {
-            load_tile(sa, 0, yes_mask);
+            load_tile(sa, kv_offset(0), yes_mask);
         }
     }
     for (; kv0 + BC < kv_nm; kv0 += BC) {
@@ -551,7 +610,7 @@ static __global__ void fattn_rdna4_d256(
     }
 #else
     GGML_UNUSED_VARS(Q, K, V, mask, KV_bounds, dst, scale_log2, ne01, ne02, ne11, gqa_ratio, nb01, nb02, nb03,
-        nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, hp_log2, grid_mode);
+        nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, hp_log2, grid_mode, lists);
     NO_DEVICE_CODE;
 #endif // FATTN_RDNA4_AVAILABLE
 }
@@ -774,7 +833,24 @@ void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor
     static const bool bounds_cache = [] { const char * e = getenv("GGML_HIP_FA_BOUNDS_CACHE"); return !e || std::atoi(e) != 0; }();
     ggml_cuda_pool_alloc<int2> KV_bounds_pool(ctx.pool());
     const int2 * KV_bounds = nullptr;
-    if (mask) {
+    static const bool skip_masked = fattn_r4_env("GGML_HIP_FA_R4_SPARSE", 1) != 0;
+    const int budget = ggml_get_op_params_i32(dst, 4);
+    const bool sparse = skip_masked && mask && nq == 16 && nw == 16 && !q8 && !variant &&
+            budget > 0 && ne11 >= 8LL*budget && ne11 >= 16384 && ntiles <= 65535 && ne03 <= 65535 &&
+            int64_t(ntiles)*ne03 <= INT_MAX;
+    ggml_cuda_pool_alloc<uint8_t> flags(ctx.pool());
+    ggml_cuda_pool_alloc<int> indices(ctx.pool());
+    if (sparse) {
+        const int steps = ne11/fattn_r4::BC;
+        const int n = ntiles*ne03;
+        flags.alloc(size_t(n)*steps);
+        indices.alloc(size_t(n)*(steps + 1));
+        fattn_r4_mark_tiles<<<dim3((steps + 63)/64, ntiles, ne03), 256, 0, stream>>>(
+                (const char *) mask->data, flags.get(), ne01, steps, nb31, nb33);
+        CUDA_CHECK(cudaGetLastError());
+        fattn_r4_pack_tiles<<<n, WARP_SIZE, 0, stream>>>(flags.get(), indices.get(), steps);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (mask) {
         const int nchunks = (ne11 + fattn_r4::KV_MAX_STEP - 1)/fattn_r4::KV_MAX_STEP;
         const int n = ntiles*ne03;
         const int64_t key[6] = {ne01, ne11, nq, ne03, nb31, nb33};
@@ -803,14 +879,16 @@ void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor
 #define FATTN_R4_ARGS \
             (const char *) Q->data, K_data, V_data, mask ? (const char *) mask->data : nullptr, KV_bounds, (float *) dst->data, \
             scale_log2, ne01, ne02, ne11, gqa_ratio, Q->nb[1], Q->nb[2], Q->nb[3], \
-            nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, hp_log2, grid_mode
+            nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, hp_log2, grid_mode, indices.get()
 #define FATTN_R4_LAUNCH(NW, M) (q8 ? fattn_rdna4_d256<NW, M, true> : fattn_rdna4_d256<NW, M, false>)<<<grid, block, fattn_r4::smem(NW), stream>>>(FATTN_R4_ARGS)
 #define FATTN_R4_EXPERIMENT(M, V, R, P) fattn_rdna4_d256<16, M, false, V, R, P><<<grid, block, (R ? 32768 : fattn_r4::smem(16)) + (P ? 16*sizeof(unsigned) : 0), stream>>>(FATTN_R4_ARGS)
 #define FATTN_R4_EXPERIMENT_MASK(V, R, P) do { \
         if (mask) { FATTN_R4_EXPERIMENT(true, V, R, P); } \
         else { FATTN_R4_EXPERIMENT(false, V, R, P); } \
     } while (0)
-    if (variant == 1) {
+    if (sparse) {
+        fattn_rdna4_d256<16, true, false, 0, false, false, true><<<grid, block, fattn_r4::smem(16), stream>>>(FATTN_R4_ARGS);
+    } else if (variant == 1) {
         FATTN_R4_EXPERIMENT_MASK(1, false, false);
     } else if (variant == 2) {
         FATTN_R4_EXPERIMENT_MASK(2, false, false);

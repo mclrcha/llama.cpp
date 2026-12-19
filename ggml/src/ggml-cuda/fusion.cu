@@ -10,6 +10,7 @@
 #include "mmdq-rdna4.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2171,6 +2172,37 @@ static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml
 #endif
 
 #if defined(GGML_USE_HIP)
+static bool ggml_cuda_try_indexer_gather(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    static const bool enabled = [] { const char * e = getenv("GGML_HIP_INDEXER_GATHER"); return !e || std::atoi(e) != 0; }();
+    const auto * rows = graph->nodes[i];
+    if (rows->op != GGML_OP_GET_ROWS || !enabled || rows->type != GGML_TYPE_F32 || rows->ne[0] != 128 ||
+            rows->ne[1] > INT_MAX - 16 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
+            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER }, { i + 3 })) {
+        return false;
+    }
+    const auto * keys = rows->src[0];
+    const auto * ids = rows->src[1];
+    auto * dst = graph->nodes[i + 3];
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    const int output = i + 3;
+    if (k != graph->nodes[i + 1] || k->src[0] != rows || w != graph->nodes[i + 2] ||
+            keys->type != GGML_TYPE_Q8_0 || keys->nb[0] != sizeof(block_q8_0) || !ggml_cuda_is_aligned(keys, 2) ||
+            ids->type != GGML_TYPE_I32 || ids->ne[0] != rows->ne[1] || !ggml_is_contiguous(ids) ||
+            q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[1] != 4 || q->ne[2] >= 8 || q->ne[3] != 1 ||
+            !ggml_cuda_is_aligned(q, 16) || q->nb[0] != sizeof(float) || k->ne[2] != rows->ne[1] ||
+            w->type != GGML_TYPE_F32 || !m || m->type != GGML_TYPE_F16 || m->nb[0] != sizeof(half) ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != rows->ne[1] ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, i, 4, &output, 1, nullptr, true)) {
+        return false;
+    }
+    ggml_cuda_lightning_indexer_gather(ctx, rows, dst);
+    return true;
+}
+
 static int ggml_cuda_try_gdn_gather(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     static const bool enabled = [] {
         const char * value = getenv("GGML_HIP_GDN_GATHER");
@@ -3799,6 +3831,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if(router_pair_skip) { return router_pair_skip; }
     const int conv_prepare_skip=ggml_cuda_try_conv_prepare(*cuda_ctx,cgraph,i);
     if(conv_prepare_skip) { return conv_prepare_skip; }
+    if (ggml_cuda_try_indexer_gather(*cuda_ctx, cgraph, i)) { return 3; }
     const int state_gather_skip = ggml_cuda_try_gdn_gather(*cuda_ctx, cgraph, i);
     if (state_gather_skip) { return state_gather_skip; }
     const int prefill_norm_gate_skip = ggml_cuda_try_prefill_norm_gate(*cuda_ctx, cgraph, i);
@@ -4414,6 +4447,32 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+#if defined(GGML_USE_HIP)
+        static const bool hc_rms = [] { const char * v = getenv("GGML_HIP_HC_RMS"); return !v || std::atoi(v) != 0; }();
+        ggml_tensor * post = cgraph->nodes[i + 2];
+        if (hc_rms && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                !post->src[3] && post->type == GGML_TYPE_F32 && post->src[0]->type == GGML_TYPE_F32 &&
+                post->src[1]->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                post->ne[0] == 2048 && post->ne[1] == 4 &&
+                post->ne[3] == 1 && post->ne[2] <= INT_MAX/4 && ggml_is_contiguous(post) &&
+                ggml_is_contiguous(post->src[0]) && ggml_is_contiguous(post->src[1]) &&
+                node->src[0]->nb[0] == sizeof(float) && node->src[0]->nb[1] % sizeof(float) == 0 &&
+                ggml_cuda_can_fuse(cgraph, i + 3, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+            const ggml_tensor * rms = cgraph->nodes[i + 3];
+            ggml_tensor * mul = cgraph->nodes[i + 4];
+            const ggml_tensor * w = mul->src[1];
+            // The allocator can reuse the old residual for the norm. Each lane loads both of its
+            // values before the reduction barrier, so an exact in-place update is safe.
+            const int outputs[] = {i + 2, i + 4};
+            if (rms->src[0] == post && mul->src[0] == rms && w->ne[0] == 2048 && w->ne[1] == 4 &&
+                    w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mul) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, outputs, 2,
+                        mul->data == post->src[1]->data ? post->src[1] : nullptr, true)) {
+                ggml_cuda_op_hc_post_rms(*cuda_ctx, post, mul);
+                return 4;
+            }
+        }
+#endif
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }

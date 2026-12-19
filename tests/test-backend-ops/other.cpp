@@ -1861,6 +1861,21 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// Qwen4 HC_POST feeds both the next RMS projection and the residual connection.
+struct test_hc_post_rms : public test_dsv4_hc_post {
+    explicit test_hc_post_rms(int64_t n) : test_dsv4_hc_post(2048, n, true, true, false, GGML_TYPE_F32, true) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_POST_RMS"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * post = test_dsv4_hc_post::build_graph(ctx);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, n_embd, hc);
+        ggml_set_name(w, "weights");
+        ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, post, 1e-6f), w);
+        return ggml_add(ctx, norm, post);
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -3982,6 +3997,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 16, 4, 1, 1 }));
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_TANH, GGML_TYPE_F32, { 16, 4, 1, 1 }));
 
+    for (int n : { 1, 4, 17, 256 }) {
+        test_cases.emplace_back(new test_hc_post_rms(n));
+    }
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
@@ -4711,6 +4729,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    for (bool ties : {false, true}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {62528, 4, 1, 1}, 512, ties));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {

@@ -186,6 +186,70 @@ static __global__ void lightning_indexer_kernel_mma(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Qwen4 verification: read the selected Q8_0 pool cells once for the whole batch. The lane assignment,
+// F32 dequantization, dot products and reductions match GET_ROWS followed by the four-head vector kernel.
+template<int N>
+static __global__ void lightning_indexer_gather_rdna4(
+        const char * keys, const int32_t * rows, const char * q, const char * mask, float * dst, const int n,
+        const int tokens, const size_t stride, const size_t nbq1, const size_t nbq2, const size_t nbm1, const float weight) {
+    const int lane = threadIdx.x;
+    const int start = (blockIdx.x*blockDim.y + threadIdx.y)*N;
+    if (start >= n) {
+        return;
+    }
+    float4 k[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int row = rows[min(start + j, n - 1)];
+        const block_q8_0 & b = ((const block_q8_0 *) (keys + size_t(row)*stride))[lane/8];
+        const float d = b.d;
+        const int off = 4*(lane%8);
+        k[j] = make_float4(b.qs[off]*d, b.qs[off+1]*d, b.qs[off+2]*d, b.qs[off+3]*d);
+    }
+    for (int t = 0; t < tokens; ++t) {
+        float scores[N] = {};
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float4 v = ((const float4 *) (q + t*nbq2 + h*nbq1))[lane];
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                float dot = 0.0f;
+                ggml_cuda_mad(dot, v.x, k[j].x);
+                ggml_cuda_mad(dot, v.y, k[j].y);
+                ggml_cuda_mad(dot, v.z, k[j].z);
+                ggml_cuda_mad(dot, v.w, k[j].w);
+                const float sum = warp_reduce_sum<WARP_SIZE, true>(dot);
+                scores[j] += (sum > 0.0f ? sum : 0.0f) * weight;
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                if (start + j < n) {
+                    const half m = ((const half *) (mask + t*nbm1))[start + j];
+                    dst[size_t(t)*n + start + j] = scores[j] + __half2float(m);
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_lightning_indexer_gather(ggml_backend_cuda_context & ctx, const ggml_tensor * rows, ggml_tensor * dst) {
+    const ggml_tensor * keys = rows->src[0];
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * m = dst->src[3];
+    constexpr int N = 4;
+    const dim3 block(WARP_SIZE, 4);
+    const int n = rows->ne[1];
+    lightning_indexer_gather_rdna4<N><<<(n + 4*N - 1)/(4*N), block, 0, ctx.stream()>>>(
+            (const char *) keys->data, (const int32_t *) rows->src[1]->data, (const char *) q->data,
+            (const char *) m->data, (float *) dst->data, n, q->ne[2], keys->nb[1], q->nb[1], q->nb[2], m->nb[1],
+            ggml_get_op_params_f32(dst->src[2], 0));
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 // TODO there is one ugly assumption used in this kernel - that WARP_SIZE is equal to 32
 // thanks to that one warp operating on float4 processes whole indexer K/Q vectors
 // 32 * 4 = 128 (N_EMBD)

@@ -942,6 +942,45 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// A strided view of the pooled half of each Qwen4 indexer cache row.
+struct test_lightning_indexer_gather : public test_lightning_indexer {
+    test_lightning_indexer_gather(int64_t n, int64_t tokens) :
+        test_lightning_indexer(128, 4, n, tokens, 1, 1, GGML_TYPE_Q8_0) {}
+
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "LIGHTNING_INDEXER_GATHER"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb);
+        auto * cache = ggml_new_tensor_2d(ctx, type_K, 2*hsk, kv + 13);
+        auto * keys = ggml_view_2d(ctx, cache, hsk, kv + 13, cache->nb[1], ggml_row_size(type_K, hsk));
+        auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+        ggml_set_name(ids, "cells");
+        auto * k = ggml_reshape_3d(ctx, ggml_get_rows(ctx, keys, ids), hsk, 1, kv);
+        auto * w = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nb), 1.0f/sqrtf(float(hsk)));
+        auto * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
+        ggml_set_name(m, "m");
+        return ggml_lightning_indexer(ctx, q, k, w, m);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "cells") == 0) {
+                std::vector<int32_t> cells(kv);
+                for (int i = 0; i < kv; ++i) {
+                    cells[i] = (i*37 + 12) % (kv + 13);
+                }
+                ggml_backend_tensor_set(t, cells.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -1299,6 +1338,9 @@ static void add_qwen_kv_cases(std::vector<std::unique_ptr<test_case>> & cases, b
         // Qwen4 prefill on the far side of the sparse-tile threshold (GQA 8, D256).
         cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 33024, 17, true, false, 0, 0,
             GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 2048));
+        // A partial final wave of steps, different masks per sequence and a short final query tile.
+        cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 16416, 19, true, false, 0, 0,
+            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 257));
         // A 64-column group boundary cuts through a head, and the last group is partial.
         cases.emplace_back(new test_flash_attn_ext_causal(256, 256, 4, {6, 1}, 32768, 17, true, false, 0, 0,
             GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
@@ -2184,6 +2226,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     // lightning_indexer
+    for (int n : { 1, 4, 5, 7, 8 }) {
+        test_cases.emplace_back(new test_lightning_indexer_gather(1089, n));
+    }
+    test_cases.emplace_back(new test_lightning_indexer_gather(16448, 4));
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
             for (int nh : { 4, 16, 32, 64 }) {

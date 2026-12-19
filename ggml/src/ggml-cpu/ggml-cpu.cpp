@@ -553,7 +553,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_ADD_ID:
             return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
         case GGML_OP_SET:
-            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_I32) && src1->type == src0->type;
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_I32) &&
+                   src1->type == src0->type;
         case GGML_OP_COUNT_EQUAL:
             return src0->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_I32;
         case GGML_OP_SILU_BACK:

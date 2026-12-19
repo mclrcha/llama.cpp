@@ -904,6 +904,8 @@ public:
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
     ggml_tensor * pool_first    = nullptr; // I32 [n_pool + 1] instead of the dense host mask
+    ggml_tensor * all_sel       = nullptr; // shared row mask when the pool budget covers every block
+    ggml_tensor * all_rows      = nullptr;
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -1096,11 +1098,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (inp_kpool->cache_only) {
         return nullptr;
     }
+    // The row-list op orders picks by pool ID, regardless of score order.
+    // With no pruning, only the shared visibility mask and the tail matter.
+    // Each layer still maintains its own pooled keys for longer contexts.
+    const bool all_pools = inp_kpool->n_group > 0 && n_pool <= hparams.indexer_top_k / kpool;
+    if (all_pools && inp_kpool->all_sel) {
+        *sel_rows = inp_kpool->all_rows;
+        return inp_kpool->all_sel;
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
-    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
+    auto * sel = build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
+    if (all_pools) {
+        inp_kpool->all_sel  = sel;
+        inp_kpool->all_rows = *sel_rows;
+    }
+    return sel;
 }
 
 // same as build_qsa_sel, without memory: the ubatch holds the whole sequence

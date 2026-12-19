@@ -546,7 +546,8 @@ constexpr size_t off_KT  = off_Q + C*D*2;             // Kt^T  [D][C]  f16 row-m
 constexpr size_t off_P   = off_KT + D*C*2;            // P     [C][C]  f16 row-major
 constexpr size_t off_U0  = off_P + C*C*2;             // U0^T  [D][C]  f32
 constexpr size_t off_G   = off_U0 + D*C*4;            // gamma_C f32
-constexpr size_t stride  = off_G + 256;
+constexpr size_t off_KT_lo = off_G + 256;            // Kt^T residual [D][C] f16
+constexpr size_t stride    = off_KT_lo + D*C*2;
 }
 
 template <int tile_mode, bool similarity>
@@ -715,26 +716,20 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
         }
     }
     // K^T into region 1 (Q is no longer needed), with the Kt^T store to global.
-    half * KT = (half *) (out + off_KT);
+    half * KT    = (half *) (out + off_KT);
+    half * KT_lo = (half *) (out + off_KT_lo);
     const float gC = sgam[C - 1];
-    // Apply decay to the original f32 keys to avoid rounding them twice.
-#pragma unroll 8
-    for (int e = tid; e < C*D; e += 256) {
-        const int t = e / D, i = e % D;
-        const int64_t tt = t0 + t;
-        const float k0 = tt < n_tokens ? k[iq3*sq3 + tt*sq2 + iq1*sq1 + i] : 0.0f;
-        sQ[t*LK + i] = __float2half(expf(sb[C - 1] - sb[t])*k0);
-    }
-    __syncthreads();
-#pragma unroll 8
-    for (int e = tid; e < C*D; e += 256) {
-        KT[e] = sQ[(e % C)*LK + e / C];
-    }
-    __syncthreads();
 #pragma unroll 8
     for (int e = tid; e < C*D; e += 256) {
         const int i = e / C, t = e % C;
-        sKT[i*LT + t] = sK[t*LK + i];
+        const half kv = sK[t*LK + i];
+        sKT[i*LT + t] = kv;
+        // Preserve the key residual for the persistent state update.
+        const int64_t tt = t0 + t;
+        const float k0 = tt < n_tokens ? k[iq3*sq3 + tt*sq2 + iq1*sq1 + i] : 0.0f;
+        const float kt = expf(sb[C - 1] - sb[t])*k0;
+        KT[i*C + t] = __float2half(kt);
+        KT_lo[i*C + t] = __float2half(kt - __half2float(KT[i*C + t]));
     }
     __syncthreads();
     // V^T into region 0 (K is no longer needed); T diag(beta gamma) and T diag(beta) into region 2 (A is no longer needed).
@@ -909,6 +904,7 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
         const half  * W   = (const half  *) (in + off_W);
         const half  * Qg  = (const half  *) (in + off_Q);
         const half  * KT  = (const half  *) (in + off_KT);
+        const half  * KT_lo = (const half *) (in + off_KT_lo);
         const half  * P   = (const half  *) (in + off_P);
         const float * U0T = (const float *) (in + off_U0) + (J0 + j)*C;
         const float gC = *(const float *) (in + off_G);
@@ -959,7 +955,7 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
             }
         }
 
-        // Carry the low part of U into the state shared by subsequent chunks.
+        // Correct both first-order f16 rounding terms in the state shared by subsequent chunks.
         tile_AB UB_lo[C/16];
 #pragma unroll
         for (int sb = 0; sb < C/16; ++sb) {
@@ -981,6 +977,7 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
                 const tile_AB kt = load_A(KT, C, 16*b, 16*sb);
                 mma(S[b], kt, UB[sb]);
                 mma(S[b], kt, UB_lo[sb]);
+                mma(S[b], load_A(KT_lo, C, 16*b, 16*sb), UB[sb]);
             }
         }
     }

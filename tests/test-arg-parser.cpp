@@ -115,6 +115,15 @@ static void test(void) {
             const auto draft = common_base_params_to_speculative(base);
             assert(!draft.moe_cache_fit); // the MoE cache is only used by the target context
         }
+
+        base.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        assert(common_model_params_to_llama(base).load_mtp);
+        base.speculative.draft.mparams.path = "draft.gguf";
+        assert(!common_model_params_to_llama(base).load_mtp);
+        auto external_draft = common_base_params_to_speculative(base);
+        assert(common_model_params_to_llama(external_draft).load_mtp);
+        base.load_mtp = true;
+        assert(common_model_params_to_llama(base).load_mtp);
     }
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");

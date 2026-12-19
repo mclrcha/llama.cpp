@@ -859,6 +859,8 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+    struct ggml_tensor * dflash2_draft_head = nullptr;
+    struct ggml_tensor * dflash2_draft_ids  = nullptr;
     struct ggml_tensor * output_draft    = nullptr; // MTP draft LM head: first draft-vocab rows of output, requantized
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
@@ -1193,6 +1195,7 @@ struct llama_model_base : public llama_model {
 
     // copy of the first draft-vocab rows of the LM head in a smaller type for the MTP draft head (see llama-model.cpp)
     void build_mtp_draft_head();
+    void load_dflash2_draft_ids();
 
     // model must define these
     void load_arch_hparams(llama_model_loader & ml) override = 0;

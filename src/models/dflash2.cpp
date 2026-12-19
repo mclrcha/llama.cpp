@@ -118,7 +118,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
+                                   ggml_tensor * ids) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -143,6 +144,12 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    // The pairwise selector and the rejection sampler both need original token IDs.
+    if (ids) {
+        GGML_ASSERT(ids->ne[1] == res->t_logits->ne[0]);
+        candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ids,
+                ggml_reshape_1d(ctx0, candidates, top_k*n_tokens)), top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -223,7 +230,19 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
-    build_logits(cur);
-
-    build_dflash2_selector(*this, model, inp_tokens);
+    // Restrict only selector-only inference. A caller requesting raw logits
+    // must always receive a complete row, even when a short head is loaded.
+    ggml_tensor * head = nullptr;
+    ggml_tensor * ids  = nullptr;
+    if (!n_outputs && !model.output && !model.d2t && cparams.ctx_other && loras->empty()) {
+        const auto * target = llama_get_model(cparams.ctx_other);
+        if (target->dflash2_draft_head && target->dflash2_draft_ids &&
+                target->dflash2_draft_head->ne[1] >= hparams.dflash_selector_top_k &&
+                target->output->ne[1] == model.vocab.n_tokens()) {
+            head = target->dflash2_draft_head;
+            ids  = target->dflash2_draft_ids;
+        }
+    }
+    build_logits(cur, head);
+    build_dflash2_selector(*this, model, inp_tokens, ids);
 }

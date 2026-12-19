@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <thread>
@@ -2220,8 +2221,69 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
     build_mtp_draft_head();
+    load_dflash2_draft_ids();
 
     return true;
+}
+
+// One ID per row in priority order, prefixed with the source vocabulary size. Only the draft uses the compact copy.
+void llama_model_base::load_dflash2_draft_ids() {
+    const char * path = std::getenv("LLAMA_DFLASH2_DRAFT_VOCAB_FILE");
+    const char * size = std::getenv("LLAMA_DFLASH2_DRAFT_VOCAB");
+    if (!path || !*path || !size || arch != LLM_ARCH_QWEN4EXP || !output || output->type != GGML_TYPE_Q6_K ||
+            output->ne[1] != vocab.n_tokens() || !ggml_is_contiguous(output) || !output->buffer ||
+            ggml_backend_buffer_is_host(output->buffer)) {
+        return;
+    }
+    char * end = nullptr;
+    const int64_t count = std::strtoll(size, &end, 10);
+    if (*end || count < 16 || count >= output->ne[1]) {
+        return;
+    }
+
+    std::ifstream file(path);
+    int64_t n_vocab;
+    if (!(file >> n_vocab) || n_vocab != output->ne[1]) {
+        throw std::runtime_error(format("invalid or incompatible DFlash2 vocabulary file: %s", path));
+    }
+    std::vector<int32_t> ids(count);
+    for (auto & id : ids) {
+        if (!(file >> id) || id < 0 || id >= n_vocab) {
+            throw std::runtime_error(format("missing or invalid DFlash2 token ID in %s", path));
+        }
+    }
+    // Sort only after taking the requested number of rows to improve memory locality.
+    std::sort(ids.begin(), ids.end());
+    if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+        throw std::runtime_error(format("duplicate DFlash2 token ID in %s", path));
+    }
+
+    ggml_context_ptr ctx { ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }) };
+    auto * w = ggml_new_tensor_2d(ctx.get(), output->type, output->ne[0], count);
+    ggml_set_name(w, "dflash2_draft.weight");
+    auto * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, count);
+    ggml_set_name(t, "dflash2_draft_ids");
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(output->buffer)) };
+    if (!buf) {
+        throw std::runtime_error("could not allocate DFlash2 draft IDs");
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    // Copy complete quantized rows without changing the verifier or converting its weights.
+    const size_t stride = output->nb[1];
+    std::vector<uint8_t> original(ggml_nbytes(output));
+    std::vector<uint8_t> compact(ggml_nbytes(w));
+    ggml_backend_tensor_get(output, original.data(), 0, original.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        memcpy(compact.data() + i*stride, original.data() + ids[i]*stride, stride);
+    }
+    ggml_backend_tensor_set(w, compact.data(), 0, compact.size());
+    ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    dflash2_draft_ids = t;
+    dflash2_draft_head = w;
+    LLAMA_LOG_INFO("%s: %lld of %lld DFlash2 rows from %s\n", __func__, (long long) count, (long long) n_vocab, path);
 }
 
 // The MTP draft head only proposes tokens: the target scores every position again, so its precision changes the

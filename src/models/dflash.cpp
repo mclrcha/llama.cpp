@@ -653,8 +653,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
-    auto * output = get_lm_head(*this, model);
+ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur, ggml_tensor * output) {
+    if (!output) {
+        output = get_lm_head(*this, model);
+    }
     cur = build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary

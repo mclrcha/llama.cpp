@@ -1969,14 +1969,21 @@ ggml_tensor * llm_graph_context::build_draft_lm_head(
     cur = build_hadamard_input(w, cur);
     ggml_tensor * w_sub  = w_draft && w_draft->ne[0] == w->ne[0] && w_draft->ne[1] == draft_vocab ? w_draft :
         ggml_view_2d(ctx0, w, w->ne[0], draft_vocab, w->nb[1], 0);
-    if (draft_candidates && draft_candidates->size() >= 16 && w_sub == w_draft &&
-            w_sub->type == GGML_TYPE_Q3_K && cur->ne[1] == 1 && ubatch.n_seqs_unq == 1 && backend_only && !full_row) {
+    // Qwen4 MTP IDs index the original Q8 head. Qwen3.5 IDs index the smaller requantized copy.
+    ggml_tensor * indexed = nullptr;
+    if (model.arch == LLM_ARCH_QWEN4EXP && w == model.output && w->type == GGML_TYPE_Q8_0) {
+        indexed = w;
+    } else if (w_sub == w_draft && w_sub->type == GGML_TYPE_Q3_K) {
+        indexed = w_sub;
+    }
+    if (draft_candidates && draft_candidates->size() >= 16 && indexed &&
+            cur->ne[1] == 1 && ubatch.n_seqs_unq == 1 && backend_only && !full_row) {
         auto inp = std::make_unique<llm_graph_input_draft_candidates>(draft_candidates);
         inp->tensor = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, draft_candidates->size());
         ggml_set_name(inp->tensor, "mtp_draft_candidates");
         ggml_set_input(inp->tensor);
         res->t_draft_candidates = inp->tensor;
-        auto * weights = ggml_reshape_3d(ctx0, w_sub, w_sub->ne[0], 1, w_sub->ne[1]);
+        auto * weights = ggml_reshape_3d(ctx0, indexed, indexed->ne[0], 1, indexed->ne[1]);
         auto * selected = ggml_mul_mat_id(ctx0, weights, cur, inp->tensor);
         res->add_input(std::move(inp));
         return ggml_reshape_2d(ctx0, selected, draft_candidates->size(), 1);

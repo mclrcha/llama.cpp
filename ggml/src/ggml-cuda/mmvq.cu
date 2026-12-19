@@ -2354,16 +2354,24 @@ void ggml_cuda_mul_mat_vec_q(
         return !value || std::atoi(value) != 0;
     }();
     const int cc_indexed = ggml_cuda_info().devices[ctx.device].cc;
-    if (dst->type == GGML_TYPE_F32 && indexed_rows && ids && !fusion && src0->type == GGML_TYPE_Q3_K &&
+    if (dst->type == GGML_TYPE_F32 && indexed_rows && ids && !fusion &&
+            (src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q8_0) &&
             GGML_CUDA_CC_IS_RDNA4(cc_indexed) && ne01 == 1 && ne03 == 1 &&
             ne11 == 1 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(ids) && ggml_is_contiguous(dst) &&
             ne00 <= INT32_MAX && s02 > 0 && ne02 <= INT32_MAX/s02 && ne1 <= INT32_MAX) {
-        constexpr auto type = GGML_TYPE_Q3_K;
-        const int nw = calc_nwarps(type, 1, MMVQ_PARAMETERS_RDNA4);
-        const int nr = calc_rows_per_block(type, 1, MMVQ_PARAMETERS_RDNA4, false, nw);
-        mul_mat_vec_q_indexed_rows<type><<<dim3((ne1 + nr - 1)/nr), dim3(32, nw), 0, stream>>>(
-            src0->data, reinterpret_cast<const block_q8_1 *>(src1_q8_1_d), ids_d, static_cast<float *>(dst_d),
-            int(ne00), int(ne02), int(ne1), int(s02));
+        const auto launch = [&](auto tag) {
+            constexpr auto type = decltype(tag)::value;
+            const int nw = calc_nwarps(type, 1, MMVQ_PARAMETERS_RDNA4);
+            const int nr = calc_rows_per_block(type, 1, MMVQ_PARAMETERS_RDNA4, false, nw);
+            mul_mat_vec_q_indexed_rows<type><<<dim3((ne1 + nr - 1)/nr), dim3(32, nw), 0, stream>>>(
+                src0->data, reinterpret_cast<const block_q8_1 *>(src1_q8_1_d), ids_d, static_cast<float *>(dst_d),
+                int(ne00), int(ne02), int(ne1), int(s02));
+        };
+        if (src0->type == GGML_TYPE_Q8_0) {
+            launch(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+        } else {
+            launch(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});
+        }
         return;
     }
 #endif

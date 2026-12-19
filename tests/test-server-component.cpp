@@ -21,6 +21,7 @@
 #include <fstream>
 #include <random>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1221,6 +1222,31 @@ static void test_dynamic_draft_vocab(testing & t) {
     t.assert_true("invalid capacity disables", vocab.select(nullptr, 0).empty());
 }
 
+static void test_ranked_draft_vocab(testing & t) {
+    common_speculative_vocab vocab;
+    for (const char * bad : {
+            "", "64 0 1 2", "65 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15",
+            "64 64 1", "64 -1 1", "64 0 1 0", "64 x"}) {
+        std::istringstream input(bad);
+        t.assert_true("reject invalid ranking", !vocab.load_ranking(input, 64, 16));
+        t.assert_true("disabled on invalid input", vocab.select(nullptr, 0).empty());
+    }
+    std::istringstream input("64 63 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16");
+    t.assert_true("load ranked prefix", vocab.load_ranking(input, 64, 16));
+    const auto original = vocab.select(nullptr, 0);
+    t.assert_true("rank before sorting", original == std::vector<int32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 63}));
+    for (int32_t id : {21, 22, 23, 24, 25, 25, 63, 64, -1}) {
+        vocab.observe(id);
+    }
+    const int32_t priority[] = {-1, 64, 44, 44, 63};
+    auto ids = vocab.select(priority, 5);
+    t.assert_true("keep core, priority and recent tokens", ids == std::vector<int32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 23, 24, 25, 44, 63}));
+    vocab.recent.clear();
+    t.assert_true("no history leak", original == vocab.select(nullptr, 0));
+    vocab.configure(64, 16);
+    t.assert_true("reset to prefix", vocab.select(nullptr, 0).back() == 15);
+}
+
 static void test_graph_reuse_sampler_sequences(testing & t) {
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
             llama_sampler_init_greedy(), llama_sampler_free);
@@ -2042,6 +2068,7 @@ int main(int argc, char ** argv) {
     t.test("checkpoint_retention", test_checkpoint_retention);
     t.test("checkpoint_branch_position", test_checkpoint_branch_position);
     t.test("dynamic_draft_vocab", test_dynamic_draft_vocab);
+    t.test("ranked_draft_vocab", test_ranked_draft_vocab);
     t.test("graph_reuse_sampler_sequences", test_graph_reuse_sampler_sequences);
 
     return t.summary();

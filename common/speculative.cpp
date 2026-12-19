@@ -11,7 +11,6 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 #include "speculative-vocab.h"
-#include "../src/llama-ext.h" // fork staging API: llama_set_mtp_draft_candidates / llama_mtp_draft_vocab_size
 
 #include <algorithm>
 #include <cassert>
@@ -2156,12 +2155,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = this->params.n_max;
 
         const char * vocab_env = getenv("LLAMA_MTP_DYNAMIC_VOCAB");
-        if (vocab_env && n_seq == 1 && !chain_heads && !is_mem_shared && !this->params.probabilistic &&
-                !backend_chains.empty() && backend_chains[0]) {
+        const char * ranking = getenv("LLAMA_MTP_DRAFT_VOCAB_FILE");
+        const char * limit = getenv("LLAMA_MTP_DRAFT_VOCAB");
+        const char * full_row = getenv("LLAMA_MTP_DRAFT_FULL_ROW");
+        const bool indexed = n_seq == 1 && !chain_heads && !is_mem_shared && !backend_chains.empty() && backend_chains[0];
+        const int32_t rows = llama_mtp_draft_vocab_size(ctx_dft);
+        const bool original_head = rows > 0 && rows == llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+        if (indexed && original_head && ranking && *ranking && limit && !(full_row && std::atoi(full_row))) {
+            char * end = nullptr;
+            const long count = std::strtol(limit, &end, 10);
+            if (end != limit && *end == '\0' && count >= 16 && count < rows) {
+                std::ifstream input(ranking);
+                if (dynamic_vocab.load_ranking(input, rows, int32_t(count))) {
+                    SPC_INF("ranked MTP draft vocabulary: %d of %d rows from %s\n", dynamic_vocab.capacity, rows, ranking);
+                } else {
+                    SPC_WRN("invalid MTP ranking %s, using the original prefix\n", ranking);
+                }
+            }
+        } else if (vocab_env && indexed && !original_head && !this->params.probabilistic) {
             char * end = nullptr;
             const long count = std::strtol(vocab_env, &end, 10);
             if (end != vocab_env && *end == '\0' && count >= 16 && count <= 65536) {
-                dynamic_vocab.configure(llama_mtp_draft_vocab_size(ctx_dft), int32_t(count));
+                dynamic_vocab.configure(rows, int32_t(count));
                 SPC_INF("dynamic MTP draft vocabulary: %d of %d rows\n", dynamic_vocab.capacity, dynamic_vocab.n_vocab);
             }
         }

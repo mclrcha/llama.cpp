@@ -2188,14 +2188,14 @@ bool llama_context::set_mtp_draft_candidates(const llama_token * ids, size_t cou
         mtp_draft_candidates.clear();
         return true;
     }
-    const auto * head = model.output_draft;
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !ids || !head || head->type != GGML_TYPE_Q3_K ||
-            count < 16 || count > size_t(head->ne[1]) ||
+    const int32_t n_vocab = llama_mtp_draft_vocab_size(this);
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !ids ||
+            count < 16 || count > size_t(n_vocab) ||
             sampling.samplers.empty() || !loras->empty()) {
         return false;
     }
     for (size_t i = 0; i < count; ++i) {
-        if (ids[i] < 0 || ids[i] >= head->ne[1] || (i > 0 && ids[i] <= ids[i - 1])) {
+        if (ids[i] < 0 || ids[i] >= n_vocab || (i > 0 && ids[i] <= ids[i - 1])) {
             return false;
         }
     }
@@ -5558,7 +5558,18 @@ bool llama_set_mtp_draft_candidates(llama_context * ctx, const llama_token * ids
 }
 
 int32_t llama_mtp_draft_vocab_size(const llama_context * ctx) {
-    const auto * head = ctx ? ctx->get_model().output_draft : nullptr;
+    if (!ctx) {
+        return 0;
+    }
+    const auto & model = ctx->get_model();
+    const auto * output = model.output;
+    if (model.arch == LLM_ARCH_QWEN4EXP && model.hparams.n_layer_nextn == 1 &&
+            !model.layers.empty() && !model.layers[0].hc_attn_norm && output && output->type == GGML_TYPE_Q8_0 &&
+            output->ne[1] <= INT32_MAX && ggml_is_contiguous(output) && output->buffer &&
+            !ggml_backend_buffer_is_host(output->buffer)) {
+        return int32_t(output->ne[1]);
+    }
+    const auto * head = model.output_draft;
     return head && head->type == GGML_TYPE_Q3_K && head->ne[1] <= INT32_MAX ? int32_t(head->ne[1]) : 0;
 }
 

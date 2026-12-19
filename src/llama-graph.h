@@ -1269,8 +1269,8 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
-    // LM head of a speculative draft: restricted to the first LLAMA_MTP_DRAFT_VOCAB tokens (default 98304; the other
-    // logits are -inf). Only the proposals change; the target model still samples every accepted token.
+    // Only the draft scores a subset of the vocabulary. The backend sampler can use explicit token IDs
+    // instead of the first LLAMA_MTP_DRAFT_VOCAB rows. The target still verifies with the full vocabulary.
     // w_draft: optional copy of those rows in a smaller type (llama_model::output_draft)
     ggml_tensor * build_draft_lm_head(
               ggml_tensor * w,

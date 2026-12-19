@@ -2200,6 +2200,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     i_batch_end[seq_id] = k;
                     if (i_batch_beg[seq_id] < 0) {
                         i_batch_beg[seq_id] = k;
+                        // Position zero has no preceding target row. begin() runs after prefill,
+                        // so clear the carry before either path copies it into the draft KV.
+                        if (batch_in.tokens[k].pos[0] == 0) {
+                            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                        }
                     }
                 }
             }

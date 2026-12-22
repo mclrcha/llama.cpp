@@ -6,7 +6,7 @@ void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
     const int64_t rank = hparams.dflash_selector_rank;
-    if (rank <= 0 || hparams.dflash_block_size <= 0 || hparams.dflash_selector_top_k <= 0 ||
+    if (rank <= 0 || hparams.dflash_selector_top_k <= 0 ||
             hparams.dflash_conv_kernel_size <= 0 || hparams.dflash_conv_group_size <= 0) {
         throw std::runtime_error("DFlash2 model is missing conv/selector metadata");
     }

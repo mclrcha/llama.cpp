@@ -32,15 +32,36 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     // drafts for M-RoPE targets carry degenerate sections [n_rot/2, 0, 0, 0]
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
-    ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size,       false);
-    ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
-    ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
-    ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
-    ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    // Overrides carry signed 64-bit values. Check before the metadata reader
+    // narrows a dimension to uint32_t (e.g. 2^32 + 8 would become 8).
+    const auto get_dimension = [&](llm_kv kid, uint32_t & value) {
+        const auto key = ml.llm_kv(kid);
+        const auto it = ml.kv_overrides.find(key);
+        if (it != ml.kv_overrides.end() && it->second.tag == LLAMA_KV_OVERRIDE_TYPE_INT &&
+                (it->second.val_i64 < 0 || it->second.val_i64 > UINT32_MAX)) {
+            throw std::runtime_error(format("invalid dimension override for %s", key.c_str()));
+        }
+        return ml.get_key(kid, value, false);
+    };
+    const bool has_block_size = get_dimension(LLM_KV_DFLASH_BLOCK_SIZE, hparams.dflash_block_size);
+    get_dimension(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size);
+    get_dimension(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size);
+    get_dimension(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank);
+    get_dimension(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k);
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
+    // Legacy DFlash files without a block size used 16 in the sampler.
+    // DSpark can predict from the anchor. Other heads need at least one mask after it.
+    if (!has_block_size && !has_markov && !has_selector && !has_lilicorr) {
+        hparams.dflash_block_size = 16;
+    }
+    const uint32_t block = hparams.dflash_block_size;
+    if (block < (has_markov ? 1u : 2u) || block > INT32_MAX ||
+            (has_selector && block > hparams.n_ctx_train)) {
+        throw std::runtime_error(format("invalid DFlash block size: %u", block));
+    }
     if (has_markov) {
         variant = VARIANT_DSPARK;
         ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);

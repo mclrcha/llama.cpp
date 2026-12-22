@@ -1848,6 +1848,58 @@ struct args_set_input_attn_mask {
     bool block_uniform;
 };
 
+// For standard sliding attention, a run of consecutive KV positions intersects
+// the visible window in a single interval. Runs need not be in position order.
+static bool fill_swa_runs(const args_set_input_attn_mask & args, ggml_fp16_t * data) {
+    const auto & batch = *args.ubatch;
+    if (args.swa_type != LLAMA_SWA_TYPE_STANDARD || args.n_stream != 1 || batch.n_seqs_unq != 1 ||
+            args.rows || args.block_uniform || args.hparams.use_alibi || batch.is_pos_2d() || batch.n_tokens < 32) {
+        return false;
+    }
+
+    const auto seq = batch.seq_id[0][0];
+    const auto & cells = args.v_cells[args.seq_to_stream[seq]];
+    struct run { int64_t start, length, pos; };
+    run spans[32];
+    size_t count = 0;
+    for (int64_t j = 0; j < args.n_kv; ++j) {
+        if (cells.is_empty(j) || !cells.seq_has(j, seq)) {
+            continue;
+        }
+        const auto p = cells.pos_get(j);
+        if (count > 0) {
+            auto & last = spans[count - 1];
+            if (last.start + last.length == j && last.pos + last.length == p) {
+                ++last.length;
+                continue;
+            }
+        }
+        if (count == sizeof(spans)/sizeof(spans[0])) {
+            return false; // fragmented cache
+        }
+        spans[count++] = { j, 1, p };
+    }
+
+    const auto drop = llama_cast<ggml_fp16_t>(-INFINITY);
+    for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+        auto * row = data + i*args.n_kv;
+        int64_t next = 0;
+        for (size_t j = 0; j < count; ++j) {
+            const auto & span = spans[j];
+            const int64_t end = batch.pos[i] - span.pos + 1;
+            const int64_t lo = std::max<int64_t>(0, end - args.n_swa);
+            const int64_t hi = std::min(span.length, end);
+            if (lo < hi) {
+                std::fill(row + next, row + span.start + lo, drop);
+                std::fill(row + span.start + lo, row + span.start + hi, ggml_fp16_t(0));
+                next = span.start + hi;
+            }
+        }
+        std::fill(row + next, row + args.n_kv, drop);
+    }
+    return true;
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -2081,6 +2133,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const uint32_t nq = ubatch->n_tokens;
         const auto * pos = ubatch->pos;
         const bool spatial = ubatch->is_pos_2d();
+        // compact_mask_queries has already checked strict monotonicity.
+        // A span of nq-1 then proves that there are no gaps.
+        const bool contiguous = int64_t(pos[nq - 1]) - pos[0] == nq - 1;
         int32_t * out = static_cast<int32_t *>(first->data);
         const int nk = first->ne[0] - 1;
         for (int j = 0; j < nk; ++j) {
@@ -2093,7 +2148,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
                 out[j] = 0;
                 continue;
             }
-            uint32_t row = static_cast<uint32_t>(std::lower_bound(pos, pos + nq, p) - pos);
+            uint32_t row = contiguous ? std::min(uint32_t(p) - uint32_t(pos[0]), nq)
+                                      : uint32_t(std::lower_bound(pos, pos + nq, p) - pos);
             if (spatial && row < nq && pos[row] == p && cells.ext_get(j).is_2d_gt(pos[2*nq + row], pos[nq + row])) {
                 ++row;
             }
@@ -2150,7 +2206,10 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         };
 
         if (dst->type == GGML_TYPE_F16) {
-            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+            auto * data = static_cast<ggml_fp16_t *>(dst->data);
+            if (!causal_attn || model.arch != LLM_ARCH_MUSE_GLIMMER || !fill_swa_runs(args, data)) {
+                set_input_attn_mask_impl<ggml_fp16_t>(args, data, causal_attn);
+            }
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
         }

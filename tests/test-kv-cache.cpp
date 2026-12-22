@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
+#include "llama-graph.h"
 
 #include <algorithm>
 #include <numeric>
@@ -15,6 +16,63 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+static void test_muse_masks() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_MUSE_GLIMMER, llama_model_default_params()));
+    init_model(*model, 1);
+    constexpr int n = 96;
+    constexpr int nk = 128;
+    constexpr int window = 23;
+    ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+    llm_attn_mask dense, reference, compact;
+    dense.raw           = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, nk, n);
+    reference.raw       = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, nk, n);
+    compact.first_query = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, nk + 1);
+    const auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(cpu)));
+    GGML_ASSERT(buf);
+
+    for (bool sliding : { false, true }) {
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, nk, 2, sliding ? window : 0, sliding ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE,
+                nullptr, nullptr, nullptr, nullptr);
+        llama_batch_allocr alloc(1);
+        auto batch = alloc.ubatch_reserve(n, 1);
+        for (int i = 0; i < n; ++i) {
+            batch.n_seq_id[i] = 1;
+            batch.seq_id[i] = batch.seq_id_unq;
+            batch.pos[i] = i;
+        }
+        const auto info = kv.find_slot(batch, false);
+        GGML_ASSERT(!info.empty());
+        kv.apply_ubatch(info, batch);
+        for (int trial = 0; trial < 4; ++trial) {
+            if (trial == 1) {
+                GGML_ASSERT(kv.seq_rm(0, 17, 26));
+            } else if (trial == 2) {
+                for (int i = 0; i < n; ++i) {
+                    batch.pos[i] = i*2 + 3;
+                }
+            } else if (trial == 3) {
+                for (int i = 1; i < n; i += 2) {
+                    GGML_ASSERT(kv.seq_rm(0, i, i+1));
+                }
+            }
+            kv.set_input_attn_mask(reference, &batch, true);
+            kv.set_input_attn_mask(sliding ? dense : compact, &batch, true);
+            const auto * f32   = static_cast<const float *>(reference.raw->data);
+            const auto * f16   = static_cast<const ggml_fp16_t *>(dense.raw->data);
+            const auto * first = static_cast<const int32_t *>(compact.first_query->data);
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < nk; ++j) {
+                    const int index = i*nk + j;
+                    const float got = sliding ? ggml_fp16_to_fp32(f16[index]) : first[j] <= i ? 0.f : -INFINITY;
+                    GGML_ASSERT(got == f32[index]);
+                }
+            }
+        }
+    }
 }
 
 int main() {
@@ -51,6 +109,7 @@ int main() {
     }
 
     llama_backend_init();
+    test_muse_masks();
 
     {
         std::string errors;

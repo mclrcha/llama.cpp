@@ -3466,6 +3466,14 @@ ggml_cgraph * llama_context::graph_reserve_input(
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
+    // Reserve the same causal mask graph used for an ordered Muse text batch.
+    // The usual zero-filled dummy positions would select the dense fallback.
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER && n_seqs == 1) {
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            ubatch.pos[t] = t;
+        }
+    }
+
     auto * res = gf_res_reserve.get();
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));

@@ -4348,6 +4348,21 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+
+        // Only the global cache has monotone visibility. Sliding-window keys
+        // can expire again inside this batch and need their own mask.
+        static const bool compact_muse = []() {
+            const char * mode = std::getenv("LLAMA_MUSE_COMPACT_MASK");
+            return mode && std::strcmp(mode, "1") == 0;
+        }();
+        auto & mask = inp->self_attn_mask;
+        if (compact_muse && model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.causal_attn && cparams.flash_attn &&
+                !cparams.training && !hparams.use_alibi && !mask.rows && !mask.block_uniform &&
+                n_tokens <= 65535 && compact_mask_queries(ubatch)) {
+            if (auto * raw = build_causal_mask(mask.raw->ne[0], mask.first_query)) {
+                mask.raw = raw;
+            }
+        }
     }
 
     {

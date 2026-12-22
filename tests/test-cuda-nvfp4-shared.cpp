@@ -1,0 +1,103 @@
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+// Compare a graph of adjacent projections with separate submissions of the
+// very same nodes. Different widths and scales catch stale per-weight values.
+static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4 = false) {
+    constexpr int k = 2560;
+    constexpr int rows[] = { 512, 128, 256, 384 };
+    auto * ctx = ggml_init({ 4*1024*1024, nullptr, true });
+    GGML_ASSERT(ctx);
+    auto * graph = ggml_new_graph_custom(ctx, 64, false);
+    auto * y = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    auto * z = mixed ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n) : y;
+    ggml_tensor * outputs[4] = {};
+    ggml_tensor * scales[4] = {};
+    for (int j = 0; j < count; ++j) {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, k, rows[j]);
+        scales[j] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        auto * out = ggml_mul_mat_ext(ctx, x, j == 3 ? z : y, scales[j], nullptr);
+        GGML_ASSERT(ggml_prec_set_src(out, fp4 || (mixed && j == 2) ? GGML_PREC_Q4 : GGML_PREC_Q8, 1));
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        outputs[j] = out;
+    }
+
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buf);
+    std::mt19937 rng(3417);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    auto random_values = [&](int64_t size) {
+        std::vector<float> vals(size);
+        for (auto & v : vals) {
+            v = dist(rng);
+        }
+        return vals;
+    };
+    auto fill = [&](ggml_tensor * input) {
+        auto vals = random_values(ggml_nelements(input));
+        ggml_backend_tensor_set(input, vals.data(), 0, ggml_nbytes(input));
+    };
+    fill(y);
+    if (z != y) {
+        fill(z);
+    }
+
+    std::vector<std::vector<float>> reference(count);
+    for (int j = 0; j < count; ++j) {
+        auto * out = outputs[j];
+        auto * x = out->src[0];
+        auto weights = random_values(ggml_nelements(x));
+        std::vector<uint8_t> data(ggml_nbytes(x));
+        GGML_ASSERT(ggml_quantize_chunk(x->type, weights.data(), data.data(), 0, rows[j], k, nullptr) == data.size());
+        ggml_backend_tensor_set(x, data.data(), 0, data.size());
+        const float scale = 0.125f*(j + 1);
+        ggml_backend_tensor_set(scales[j], &scale, 0, sizeof(scale));
+        auto * single = ggml_new_graph_custom(ctx, 64, false);
+        ggml_build_forward_expand(single, out);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, single) == GGML_STATUS_SUCCESS);
+        reference[j].resize(ggml_nelements(out));
+        ggml_backend_tensor_get(out, reference[j].data(), 0, ggml_nbytes(out));
+        // A missing projection must not pass by reading the previous run.
+        ggml_backend_tensor_memset(out, 0, 0, ggml_nbytes(out));
+    }
+
+    GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    for (int j = 0; j < count; ++j) {
+        auto * out = outputs[j];
+        std::vector<float> result(ggml_nelements(out));
+        ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+        bool nonzero = false;
+        for (const float v : result) {
+            GGML_ASSERT(std::isfinite(v));
+            nonzero |= v != 0.0f;
+        }
+        GGML_ASSERT(nonzero);
+        GGML_ASSERT(std::memcmp(reference[j].data(), result.data(), ggml_nbytes(out)) == 0);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    std::printf("ok cols=%d projections=%d mixed=%d fp4=%d\n", n, count, mixed, fp4);
+}
+
+int main() {
+    ggml_backend_load_all();
+    auto * backend = ggml_backend_init_by_name("CUDA0", nullptr);
+    GGML_ASSERT(backend);
+    for (int n : { 6, 7, 8, 9, 16, 24, 25, 127, 128, 129, 1024 }) {
+        check(backend, n, 2, false);
+        check(backend, n, 3, false);
+        check(backend, n, 4, false);
+        check(backend, n, 4, true);
+        check(backend, n, 4, false, true);
+        check(backend, n, 4, true, true);
+    }
+    ggml_backend_free(backend);
+}

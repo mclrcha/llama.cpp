@@ -93,6 +93,24 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // Schedule independent projections together before Q/K normalization.
+            // The final layer can gather a subset of rows for the gate below.
+            ggml_tensor * gate = nullptr;
+            const auto dense_projection = [attn_inp](const ggml_tensor * t) {
+                return t->op == GGML_OP_RESHAPE && t->src[0]->op == GGML_OP_MUL_MAT &&
+                       t->src[0]->src[0]->type == GGML_TYPE_NVFP4 && t->src[0]->src[1] == attn_inp;
+            };
+            if (n_tokens > 1 && dense_projection(Qcur) && dense_projection(Kcur) && dense_projection(Vcur)) {
+                ggml_build_forward_expand(gf, Qcur->src[0]);
+                ggml_build_forward_expand(gf, Kcur->src[0]);
+                ggml_build_forward_expand(gf, Vcur->src[0]);
+                if (il != n_layer - 1 || !inp_out_ids) {
+                    gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                    cb(gate, "attn_gate_proj", il);
+                    ggml_build_forward_expand(gf, gate);
+                }
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -119,8 +137,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
-            cb(gate, "attn_gate_proj", il);
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+            }
 
             gate = ggml_sigmoid(ctx0, gate);
             cb(gate, "attn_gate_sig", il);

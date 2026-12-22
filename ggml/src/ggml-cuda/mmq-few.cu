@@ -4,6 +4,7 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "mmq-few.cuh"
+#include "mmq-shared.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -1761,7 +1762,35 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+// The Q8_1 layout for dense NVFP4 depends only on the common input. Keep the
+// quantized buffer alive for these consecutive launches on the current stream.
+bool ggml_cuda_try_mmq_few_shared(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int count) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_tensor * y = nodes[0]->src[1];
+    if (mmq_few_use_fp4(GGML_TYPE_NVFP4, ggml_prec_get_src(nodes[0], 1), cc)) {
+        return false;
+    }
+
+    const int ncg = mmq_few_ncg(y->ne[1]);
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<int4> q(ctx.pool(), y->ne[0]/QK_K*ncg*MMQ_FEW_Q8_1_INT4);
+    quantize_mmq_few_q8_1_cuda(y->data, y->type, q.get(), mmq_few_ds_layout(GGML_TYPE_NVFP4), true,
+        y->ne[0], y->nb[1]/y->nb[0], y->nb[2]/y->nb[0], y->nb[3]/y->nb[0], y->ne[1], 1, 1, stream);
+    for (int j = 0; j < count; ++j) {
+        ggml_tensor * out = nodes[j];
+        const ggml_tensor * scale = ggml_get_src_scale(out, 0);
+        const float * scale_d = scale ? (const float *) scale->data : nullptr;
+        launch_mul_mat_q_few_switch_ncg<GGML_TYPE_NVFP4>(out->src[0], y, out, q.get(), nullptr,
+            scale_d, nullptr, 0, ncg, stream);
+    }
+    return true;
+}
+
 #else // !defined(GGML_USE_MUSA)
+
+bool ggml_cuda_try_mmq_few_shared(ggml_backend_cuda_context &, ggml_tensor * const *, int) {
+    return false;
+}
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {

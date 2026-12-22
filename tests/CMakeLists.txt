@@ -386,6 +386,9 @@ llama_build(test-backend-ops/main.cpp
 llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
+if (GGML_CUDA)
+    llama_build(test-cuda-nvfp4-shared.cpp LINK ggml)
+endif()
 
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)

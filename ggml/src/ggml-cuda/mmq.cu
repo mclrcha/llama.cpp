@@ -2,6 +2,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "mmq-shared.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -183,9 +184,9 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-void ggml_cuda_mul_mat_q(
+static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, ggml_tensor * const * nodes, int count) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -339,6 +340,24 @@ void ggml_cuda_mul_mat_q(
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        // Dense matrices in a group have the same K, precision and non-fallback
+        // tiling. Only the weight, row count, output and scalar scale vary.
+        for (int j = 1; j < count; ++j) {
+            const ggml_tensor * out = nodes[j];
+            const ggml_tensor * x = out->src[0];
+            const ggml_tensor * scale = ggml_get_src_scale(out, 0);
+            mmq_args next = args;
+            next.x = (const char *) x->data;
+            next.dst = out->data;
+            next.nrows_x = x->ne[1];
+            next.nrows_dst = out->nb[1] / ts_dst;
+            next.stride_channel_x = x->nb[2] / ts_src0;
+            next.stride_sample_x = x->nb[3] / ts_src0;
+            next.stride_channel_dst = out->nb[2] / ts_dst;
+            next.stride_sample_dst = out->nb[3] / ts_dst;
+            next.fusion.x_scale = scale->data;
+            ggml_cuda_mul_mat_q_switch_type(ctx, next, stream, prec_src1);
+        }
         return;
     }
 
@@ -421,6 +440,20 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr, 1);
+}
+
+void ggml_cuda_mul_mat_q_shared(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int count) {
+    ggml_tensor * first = nodes[0];
+    ggml_cuda_mm_fusion_args_host fusion = {};
+    fusion.x_scale = ggml_get_src_scale(first, 0);
+    fusion.prec_src1 = ggml_prec_get_src(first, 1);
+    ggml_cuda_mul_mat_q_impl(ctx, first->src[0], first->src[1], nullptr, first, &fusion, nodes, count);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

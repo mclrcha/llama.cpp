@@ -182,6 +182,8 @@ struct ggml_cuda_stream_context;
 // Q8_1 copies of recent matrix-vector inputs. Two slots keep an activation that feeds several projections
 // (e.g. MoE shared expert and routed experts) while a smaller intermediate is quantized in between.
 struct ggml_hip_mmvq_cache {
+    // The same activation can feed both MMVQ and WMMA. Their packed Q8_1 bytes are incompatible.
+    enum class layout : uint8_t { mmvq, wmma_ds4_8 };
     static constexpr size_t capacity  = 1 << 20; // per slot
     static constexpr int    nslots    = 2;
     static constexpr int    ncounters = 4096;    // zero-initialized, reset by their users
@@ -189,6 +191,7 @@ struct ggml_hip_mmvq_cache {
     const ggml_tensor * src[nslots] = {nullptr};
     int last = 0;
     bool enabled = false;
+    layout packed[nslots] = {};
 
     char * slot(const int k) const {
         return static_cast<char *>(data) + k*capacity;
@@ -228,9 +231,9 @@ struct ggml_hip_mmvq_cache {
         return true;
     }
 
-    char * acquire(const ggml_tensor * source, bool & reuse) {
+    char * acquire(const ggml_tensor * source, bool & reuse, layout format = layout::mmvq) {
         for (int k = 0; k < nslots; ++k) {
-            if (same_data(src[k], source)) {
+            if (packed[k] == format && same_data(src[k], source)) {
                 reuse = true;
                 last  = k;
                 return slot(k);
@@ -239,6 +242,7 @@ struct ggml_hip_mmvq_cache {
         reuse = false;
         last = (last + 1) % nslots; // least recently used for two slots
         src[last] = source;
+        packed[last] = format;
         return slot(last);
     }
 
@@ -258,6 +262,7 @@ struct ggml_hip_mmvq_cache {
     void commit() {
         if (pending) {
             src[pending_slot] = pending;
+            packed[pending_slot] = layout::mmvq;
             last = pending_slot;
             pending = nullptr;
         }

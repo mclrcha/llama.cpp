@@ -1124,18 +1124,32 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
     float sum_d[8] = {0.0f};
     float sum_m[8] = {0.0f};
     const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+    // On RDNA4 each lane consumes either the low or the high two words
+    // of each 16-byte group. Select them before unpacking both nibbles.
+    constexpr bool select_pair = type == GGML_TYPE_Q4_K && half && MMQ_FEW_WMMA_NE == 2;
+    constexpr int words = select_pair ? 4 : 8;
+    const int first = select_pair ? 0 : i0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        int qs[8];
+        int qs[words];
+        if constexpr (select_pair) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qs[i] = get_int_b4(bx->qs + 32*j, i);
+            for (int i = 0; i < 2; ++i) {
+                const int4 v = ((const int4 *) bx->qs)[2*j + i];
+                qs[2*i + 0] = i0 ? v.z : v.x;
+                qs[2*i + 1] = i0 ? v.w : v.y;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qs[i] = get_int_b4(bx->qs + 32*j, i);
+            }
         }
 #pragma unroll
         for (int s = 2*j; s < 2*j + 2; ++s) {
-            int b[8];
+            int b[words];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < words; ++i) {
                 b[i] = (qs[i] >> (4*(s % 2))) & 0x0F0F0F0F;
                 if constexpr (type == GGML_TYPE_Q5_K) {
                     b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
@@ -1146,8 +1160,8 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
 
             const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
             mmq_few_tile_c C;
-            mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
-            mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+            mmq_few_wmma(C, yf.qs[0], b + first);
+            mmq_few_wmma(C, yf.qs[1], b + first + words/2);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
                 sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
@@ -1501,22 +1515,40 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
 
     const int nunits = ne00 / QK_K;
 
-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
-    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
-        ne11, ne12, ne13, stream);
+    const size_t count = size_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4;
+    ggml_cuda_pool_alloc<int4> temporary(ctx.pool());
+    int4 * src1_q = nullptr;
+    bool reuse = false;
+#if defined(GGML_USE_HIP)
+    // Consecutive projections in an eight-token verification step share their input.
+    // Only cache a single group of eight rows: the WMMA packing depends on the group boundary.
+    auto & cache = ctx.mmvq_cache;
+    if (cache.enabled && ctx.curr_stream_no == 0 && ne11 == 8 && ne12 == 1 && ne13 == 1 &&
+            src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+            count <= cache.capacity/sizeof(int4)) {
+        src1_q = reinterpret_cast<int4 *>(cache.acquire(src1, reuse, ggml_hip_mmvq_cache::layout::wmma_ds4_8));
+    }
+#endif
+    if (!src1_q) {
+        src1_q = temporary.alloc(count);
+    }
+    if (!reuse) {
+        quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q, mmq_few_ds_layout(src0->type),
+                ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+    }
 
     switch (src0->type) {
         case GGML_TYPE_Q4_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q, stream);
             break;
         case GGML_TYPE_Q5_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q, stream);
             break;
         case GGML_TYPE_Q6_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q, stream);
             break;
         case GGML_TYPE_IQ4_NL:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q, stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ with WMMA");

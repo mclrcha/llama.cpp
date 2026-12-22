@@ -7,6 +7,14 @@
 // the proposal returned to the rejection sampler after the step passes that cutoff.
 inline bool common_dflash2_proposal_probs(const float * scores, int count, int best, float temperature,
         float factor, float confidence_min, float proposal_min_p, std::vector<float> & probs) {
+    // A malformed selector or cutoff must stop the draft, never pass a zero-mass
+    // distribution to the verifier. Validate before indexing scores[best].
+    if (!scores || best < 0 || best >= count ||
+            !(temperature > 0.0f && std::isfinite(temperature) && factor > 0.0f && std::isfinite(factor)) ||
+            !(confidence_min >= 0.0f && confidence_min <= 1.0f) ||
+            !(proposal_min_p >= 0.0f && proposal_min_p <= 1.0f)) {
+        return false;
+    }
     const float temp = temperature * factor;
     const bool regular = temp > 0.0f && std::isfinite(temp);
     probs.resize(count);

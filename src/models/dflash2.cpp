@@ -5,12 +5,18 @@
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
-    const int64_t rank = hparams.dflash_selector_rank;
-    if (rank <= 0 || hparams.dflash_block_size <= 0 || hparams.dflash_selector_top_k <= 0 ||
+    const int64_t rank  = hparams.dflash_selector_rank;
+    const int64_t top_k = hparams.dflash_selector_top_k;
+    if (rank <= 0 || hparams.dflash_block_size <= 0 || top_k <= 0 ||
             hparams.dflash_conv_kernel_size <= 0 || hparams.dflash_conv_group_size <= 0) {
         throw std::runtime_error("DFlash2 model is missing conv/selector metadata");
     }
-    if (n_embd < hparams.dflash_selector_top_k * (hparams.dflash_selector_top_k + 1)) {
+    if (top_k > n_vocab) {
+        throw std::runtime_error("DFlash2 selector requests more candidates than vocabulary entries");
+    }
+    // Each row contains top_k token ids and top_k squared transition scores.
+    // Check the product without multiplying untrusted 32-bit dimensions.
+    if (top_k > n_embd / (top_k + 1)) {
         throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
     }
 

@@ -175,6 +175,10 @@ struct common_sampler {
     std::mt19937 rng;
     int prefilter_rank = 0;
 
+    // Scratch only. A sampler snapshot must not copy or restore these buffers.
+    std::vector<llama_token_data> rejection_residual = {};
+    std::vector<llama_token_data> rejection_mask     = {};
+
     // XTC can advance the active view into the candidates buffer.
     void restore_candidate_view(const common_sampler & src) {
         cur_p = src.cur_p;
@@ -840,9 +844,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     // draws come from the sampler's own stream, so they stay independent of what was drafted
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 
-    std::vector<llama_token_data> residual;
-
-    std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
+    auto & residual = gsmpl->rejection_residual;
+    auto & cand     = gsmpl->rejection_mask;
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
@@ -899,7 +902,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         residual.clear();
         float sum = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const float p = p_of(k);
+            if (p <= 0.0f) {
+                continue;
+            }
+            const float r = p - prob_of(q.data(), q.size(), cur_p->data[k].id);
             if (r > 0.0f) {
                 residual.push_back({ cur_p->data[k].id, 0.0f, r });
                 sum += r;

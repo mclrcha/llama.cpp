@@ -991,6 +991,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_batch batch_inject; // target features for KV cache injection
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
+    std::vector<int32_t> i_batch_beg;
+    std::vector<int32_t> i_batch_end;
 
     std::vector<common_sampler_ptr> smpls;
 
@@ -1106,7 +1108,10 @@ protected:
         batch        = common_batch(ctx_dft);
         batch_inject = common_batch(ctx_dft);
 
-        smpls.resize(n_seq);
+        // DFlash2 samples the selector lattice directly, without a logits sampler.
+        if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            smpls.resize(n_seq);
+        }
         for (auto & s : smpls) {
             common_params_sampling sparams;
             sparams.no_perf  = false;
@@ -1226,8 +1231,8 @@ public:
         const int32_t n_tokens = batch_in.size();
 
         // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
-        std::vector<int32_t> i_batch_beg(n_seq, -1);
-        std::vector<int32_t> i_batch_end(n_seq, -1);
+        i_batch_beg.assign(n_seq, -1);
+        i_batch_end.assign(n_seq, -1);
         for (int32_t k = 0; k < n_tokens; ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
             if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
@@ -1692,6 +1697,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<dflash2_filter_policy> filter;
     bool adaptive = false;
 
+    // Selector rows are consumed serially. Keep scratch storage across draft calls.
+    std::vector<float>   probs;
+    std::vector<int32_t> sorted_idx;
+
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
@@ -1740,10 +1749,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         batch.clear();
 
-        // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        // Every active sequence contributes one fixed-size block, in sequence order.
+        const int32_t n_block_tokens = params.n_max + 1;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1758,14 +1765,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 policy.start(timed ? ggml_time_us() : 0);
             }
 
-            common_sampler_reset(smpls[seq_id].get());
-
             const int32_t n = (int32_t) dp.pos0;
-
-            const int32_t n_draft = params.n_max;
-            const int32_t n_block_tokens = n_draft + 1;
-            i_block_beg[seq_id] = batch.size();
-            n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
@@ -1782,19 +1782,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
+        int32_t next_block = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_block_beg[seq_id] < 0) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
                 continue;
             }
-            auto & dp = dparams[seq_id];
-
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
-
+            const int32_t beg = next_block;
+            next_block += n_block_tokens;
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            result.reserve(params.n_max);
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -1820,8 +1820,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
 
-            std::vector<float>   probs;
-            std::vector<int32_t> sorted_idx;
+            if (sample) {
+                dp.result_q->reserve(params.n_max);
+            }
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {

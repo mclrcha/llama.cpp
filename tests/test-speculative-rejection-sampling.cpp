@@ -1,10 +1,12 @@
 #include "sampling.h"
+#include "speculative.h"
 #include "speculative-dflash2-probs.h"
 #include "llama.h"
 #include "common.h"
 #include "arg.h"
 #include "log.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cmath>
 #include <cstdlib>
@@ -15,6 +17,16 @@
 #include <unordered_map>
 
 static bool test_dflash2_proposals() {
+    const auto dflash = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    const auto ngram  = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+    if (common_speculative_needs_draft_prompt({dflash}) ||
+        common_speculative_needs_draft_prompt({COMMON_SPECULATIVE_TYPE_DRAFT_MTP}) ||
+        !common_speculative_needs_draft_prompt({ngram}) ||
+        !common_speculative_needs_draft_prompt({dflash, ngram}) ||
+        !common_speculative_needs_draft_prompt({})) {
+        return false;
+    }
+
     const float tail = std::log(0.04f);
     const float scores[] = {0.0f, tail, tail, tail};
     const float large = std::numeric_limits<float>::max();
@@ -22,6 +34,15 @@ static bool test_dflash2_proposals() {
     const float tiny = std::numeric_limits<float>::denorm_min();
     const float unusable[] = {-INFINITY, -INFINITY};
     std::vector<float> q;
+    if (common_dflash2_proposal_probs(scores, 4, 4, 1, 1, 0, 0, q) ||
+        common_dflash2_proposal_probs(scores, 4, 0, -1, 1, 0, 0, q) ||
+        common_dflash2_proposal_probs(scores, 4, 0, INFINITY, 1, 0, 0, q) ||
+        common_dflash2_proposal_probs(scores, 4, 0, 1, 1, 0, 1.1f, q) ||
+        common_dflash2_proposal_probs(scores, 4, 0, 1, 1, NAN, 0, q) ||
+        !common_dflash2_proposal_probs(scores, 4, 0, 1, 1, 0, 1, q) ||
+        q != std::vector<float>({1, 0, 0, 0})) {
+        return false;
+    }
     if (common_dflash2_proposal_probs(scores, 4, 0, 1.0f, 1.0f, 0.9f, 0.05f, q) ||
             !common_dflash2_proposal_probs(scores, 4, 0, 1.0f, 1.0f, 0.8f, 0.05f, q) ||
             q != std::vector<float>({1, 0, 0, 0})) {
@@ -71,7 +92,7 @@ static bool test_snapshot_candidates(llama_model * model, llama_context * ctx) {
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
 
-static int test_speculative_rejection_sampling(common_params & params, int n_trials) {
+static int test_speculative_rejection_sampling(common_params & params, int n_trials, bool sparse) {
     params.sampling.backend_sampling = false;
     auto llama_init = common_init_from_params(params);
 
@@ -130,8 +151,11 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
 
     std::unordered_map<llama_token, int> token_counts;
 
-    std::vector<llama_token_data> q(n_vocab);
-    for (int i = 0; i < n_vocab; ++i) {
+    // A selector only returns a short list. Exercise tokens outside its support
+    // and repeatedly reuse the verifier after a rejection.
+    const int n_proposals = sparse ? std::min(n_vocab, 8) : n_vocab;
+    std::vector<llama_token_data> q(n_proposals);
+    for (int i = 0; i < n_proposals; ++i) {
         q[i].id = i;
         q[i].logit = 0.0f;
     }
@@ -278,7 +302,10 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
 
-    const int result = test_speculative_rejection_sampling(params, parsed->n_trials);
+    int result = test_speculative_rejection_sampling(params, parsed->n_trials, false);
+    if (result == 0) {
+        result = test_speculative_rejection_sampling(params, parsed->n_trials, true);
+    }
     if (result == 0) {
         LOG("\nAll tests passed.\n");
     } else {

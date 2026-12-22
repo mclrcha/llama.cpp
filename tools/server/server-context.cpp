@@ -333,7 +333,7 @@ struct server_slot {
 
     llama_tokens spec_draft;
 
-    // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
+    // Per-token proposal distributions for probabilistic drafters, including DFlash2.
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
@@ -4228,10 +4228,10 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        // MTP uses pending hidden states and id_last. Only materialize the full
-                        // history for other drafters (including mixed chains) or its debug log.
+                        // DFlash2 uses positions, injected features and id_last. Avoid scanning the
+                        // prompt on every block unless another drafter or debug logging needs it.
                         const auto & types = params_base.speculative.types;
-                        if (types.size() != 1 || types.front() != COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                        if (common_speculative_needs_draft_prompt(types) ||
                                 common_log_get_verbosity_thold() >= LOG_LEVEL_DEBUG) {
                             slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                         }

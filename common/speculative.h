@@ -5,6 +5,12 @@
 
 struct common_speculative;
 
+// Only the per-step draft is independent of the history. begin() still gets the full prompt.
+inline bool common_speculative_needs_draft_prompt(const std::vector<common_speculative_type> & types) {
+    return types.size() != 1 || (types.front() != COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
+                                 types.front() != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+}
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 

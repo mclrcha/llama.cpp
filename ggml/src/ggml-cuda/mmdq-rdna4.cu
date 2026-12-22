@@ -373,9 +373,16 @@ static __global__ void mmdq_rdna4(
     }
     mmdq_lds_barrier();
 
-    for (int t = 0; t < nsteps; t += 2) {
+    // Peel the last pair so the compiler can drop the final prefetch and
+    // specialize the last two sub-blocks. K is a multiple of 256.
+    constexpr bool peel = type == GGML_TYPE_Q4_K && REUSE && EARLY_DEQUANT;
+    for (int t = 0; t < nsteps - (peel ? 2 : 0); t += 2) {
         step(t,     b0, b1);
         step(t + 1, b1, b0);
+    }
+    if constexpr (peel) {
+        step(nsteps - 2, b0, b1);
+        step(nsteps - 1, b1, b0);
     }
 
     // C layout: lane holds token l16 of the tile and weight rows [8 h, 8 h + 8).

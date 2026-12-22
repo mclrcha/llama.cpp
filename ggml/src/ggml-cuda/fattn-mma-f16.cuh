@@ -499,6 +499,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
             ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + 2*i, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + 2*i);
         }
+#if defined(RDNA4)
+    } else if constexpr (nbatch_fa == 64 && ncols1 == 8 && nwarps == 4 && warp_size == 32) {
+        // Load two complete mask rows per wave in one pass. Partial and sparse
+        // tiles go through the checked path above.
+        const int j_sram = 2*threadIdx.y + threadIdx.x/16;
+        const int j_vram = fastmodulo(j0 + j_sram, ne01);
+        const int i = 4*(threadIdx.x % 16);
+        ggml_cuda_memcpy_1<4*sizeof(half)>(tile_mask + j_sram*(nbatch_fa + 8) + i,
+                                           mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + i);
+#endif
     } else {
 #pragma unroll
         for (int j1 = 0; j1 < ncols1; j1 += nwarps) {

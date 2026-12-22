@@ -1262,7 +1262,6 @@ static __global__ void mul_mat_q_few_wmma(
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
 #if defined(AMD_WMMA_AVAILABLE)
-    constexpr int warp_size = WARP_SIZE;
     constexpr int unit_size = mmq_few_unit_size(type);
     static_assert(mmq_few_wmma_supported(type), "unsupported type");
 
@@ -1284,23 +1283,36 @@ static __global__ void mul_mat_q_few_wmma(
         mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
     }
 
-    // reduce the sums over the warps
+    // The multi-wave Q4_K specialization only runs on RDNA4 with 8 columns.
+    // Lanes 16..31 own the unused columns. Pack four partial sums per LDS
+    // transaction, preserving the original order of additions for each output.
+    constexpr bool compact = nwarps > MMQ_FEW_NWARPS;
+    static_assert(!compact || (half && type == GGML_TYPE_Q4_K), "expected half-tile Q4_K");
+    constexpr int lanes = compact ? 16 : WARP_SIZE;
+    constexpr int width = compact ? 4 : 1;
     float * buf_sum = buf_sum_mmq_few_wmma;
-    if (threadIdx.y > 0) {
+    if (threadIdx.y > 0 && threadIdx.x < lanes) {
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            buf_sum[((threadIdx.y - 1)*8 + v)*warp_size + threadIdx.x] = sum[v];
+        for (int v = 0; v < 8; v += width) {
+            const int offset = ((threadIdx.y - 1)*8 + v)*lanes + threadIdx.x*width;
+            ggml_cuda_memcpy_1<width*sizeof(float)>(buf_sum + offset, sum + v);
         }
     }
     __syncthreads();
-    if (threadIdx.y > 0) {
+    if (threadIdx.y > 0 || threadIdx.x >= lanes) {
         return;
     }
 #pragma unroll
     for (int w = 0; w < nwarps - 1; ++w) {
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            sum[v] += buf_sum[(w*8 + v)*warp_size + threadIdx.x];
+        for (int v = 0; v < 8; v += width) {
+            float partial[width];
+            const int offset = (w*8 + v)*lanes + threadIdx.x*width;
+            ggml_cuda_memcpy_1<width*sizeof(float)>(partial, buf_sum + offset);
+#pragma unroll
+            for (int j = 0; j < width; ++j) {
+                sum[v + j] += partial[j];
+            }
         }
     }
 
@@ -1412,7 +1424,8 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
 
     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
     const dim3 block_dims(WARP_SIZE, nwarps, 1);
-    constexpr int nbytes_shared = (nwarps - 1)*8*WARP_SIZE*sizeof(float);
+    constexpr int lanes = nwarps > MMQ_FEW_NWARPS ? 16 : WARP_SIZE;
+    constexpr int nbytes_shared = (nwarps - 1)*8*lanes*sizeof(float);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
     ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half, nwarps>, params,
         (const char *) src0->data, src1_q, (float *) dst->data,

@@ -75,6 +75,55 @@ static llama_token sample_dist(llama_sampler * sampler, const std::vector<float>
     return cur_p.data[cur_p.selected].id;
 }
 
+static void test_mirostat_snapshot() {
+    std::vector<float> logits(256);
+    for (size_t i = 0; i < logits.size(); ++i) {
+        logits[i] = -std::log(float(i + 1));
+    }
+    for (auto * src : { llama_sampler_init_mirostat(256, LLAMA_DEFAULT_SEED, 5.0f, 0.1f, 100),
+                        llama_sampler_init_mirostat_v2(LLAMA_DEFAULT_SEED, 5.0f, 0.1f) }) {
+        for (int i = 0; i < 7; ++i) {
+            sample_dist(src, logits);
+        }
+        auto * copy = llama_sampler_clone(src);
+        GGML_ASSERT(llama_sampler_get_seed(copy) == llama_sampler_get_seed(src));
+        for (int i = 0; i < 20; ++i) {
+            GGML_ASSERT(sample_dist(copy, logits) == sample_dist(src, logits));
+        }
+        llama_sampler_free(copy);
+        llama_sampler_free(src);
+    }
+}
+
+static void test_adaptive_p_snapshot() {
+    const std::vector<float> logits = { 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f };
+    auto * src = llama_sampler_init_adaptive_p(0.20f, 0.7f, 781);
+    for (int i = 0; i < 9; ++i) {
+        llama_sampler_accept(src, sample_dist(src, logits));
+    }
+    auto * copy = llama_sampler_clone(src);
+    for (int i = 0; i < 25; ++i) {
+        const auto id = sample_dist(src, logits);
+        GGML_ASSERT(sample_dist(copy, logits) == id);
+        llama_sampler_accept(src, id);
+        llama_sampler_accept(copy, id);
+    }
+    llama_sampler_free(copy);
+    // Cloning between apply and accept must also preserve the pending update.
+    const auto pending = sample_dist(src, logits);
+    copy = llama_sampler_clone(src);
+    llama_sampler_accept(src, pending);
+    llama_sampler_accept(copy, pending);
+    for (int i = 0; i < 25; ++i) {
+        const auto id = sample_dist(src, logits);
+        GGML_ASSERT(sample_dist(copy, logits) == id);
+        llama_sampler_accept(src, id);
+        llama_sampler_accept(copy, id);
+    }
+    llama_sampler_free(copy);
+    llama_sampler_free(src);
+}
+
 static void test_dist_singleton_rng() {
     llama_sampler * singleton = llama_sampler_init_dist(4242);
     llama_sampler * control   = llama_sampler_init_dist(4242);
@@ -372,6 +421,8 @@ int main(void) {
     test_logit_bias_sorted();
 
     test_dist_singleton_rng();
+    test_adaptive_p_snapshot();
+    test_mirostat_snapshot();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

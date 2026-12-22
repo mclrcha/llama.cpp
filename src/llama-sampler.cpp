@@ -2502,17 +2502,7 @@ static void llama_sampler_mirostat_apply(struct llama_sampler * smpl, llama_toke
 
 static struct llama_sampler * llama_sampler_mirostat_clone(const struct llama_sampler * smpl) {
     const auto * ctx = (const llama_sampler_mirostat *) smpl->ctx;
-    auto * result = llama_sampler_init_mirostat(ctx->n_vocab, ctx->seed, ctx->tau, ctx->eta, ctx->m);
-
-    // copy the state
-    {
-        auto * result_ctx = (llama_sampler_mirostat *) result->ctx;
-
-        result_ctx->mu  = ctx->mu;
-        result_ctx->rng = ctx->rng;
-    }
-
-    return result;
+    return llama_sampler_init(smpl->iface, new llama_sampler_mirostat(*ctx));
 }
 
 static void llama_sampler_mirostat_reset(struct llama_sampler * smpl) {
@@ -2614,18 +2604,7 @@ static void llama_sampler_mirostat_v2_reset(struct llama_sampler * smpl) {
 
 static struct llama_sampler * llama_sampler_mirostat_v2_clone(const struct llama_sampler * smpl) {
     const auto * ctx = (const llama_sampler_mirostat_v2 *) smpl->ctx;
-
-    auto * result = llama_sampler_init_mirostat_v2(ctx->seed, ctx->tau, ctx->eta);
-
-    // copy the state
-    {
-        auto * result_ctx = (llama_sampler_mirostat_v2 *) result->ctx;
-
-        result_ctx->mu  = ctx->mu;
-        result_ctx->rng = ctx->rng;
-    }
-
-    return result;
+    return llama_sampler_init(smpl->iface, new llama_sampler_mirostat_v2(*ctx));
 }
 
 static void llama_sampler_mirostat_v2_free(struct llama_sampler * smpl) {
@@ -3728,9 +3707,9 @@ struct llama_sampler_adaptive_p {
     std::mt19937       rng;               // RNG state
     float              weighted_sum;      // sum(p_i * decay^i)
     float              total_weight;      // sum(decay^i), converges to 1/(1-decay)
-    std::vector<float> original_probs;    // pre-transform probs, cached for EMA update
+    std::vector<float> original_probs;    // scratch for apply, not part of a snapshot
     llama_token        pending_token_id;  // token ID of selected token
-    int32_t            pending_token_idx; // index of orig. prob. of selected token in original_probs
+    float              pending_prob;      // original probability for the pending EMA update
 };
 
 // adaptive probability transformation constants
@@ -3755,11 +3734,8 @@ static void llama_sampler_adaptive_p_apply(struct llama_sampler * smpl, llama_to
         return;
     }
 
-    // store the original probabilities
+    // Keep the original probabilities until the selected token is known.
     ctx->original_probs.resize(cur_p->size);
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        ctx->original_probs[i] = cur_p->data[i].p;
-    }
 
     // using the EMA, compute the adapted target probability for the current sampling step
     auto target = std::clamp(ctx->target, 0.0f, 1.0f);
@@ -3775,6 +3751,7 @@ static void llama_sampler_adaptive_p_apply(struct llama_sampler * smpl, llama_to
     // after the softmax.
     //
     for (size_t i = 0; i < cur_p->size; ++i) {
+        ctx->original_probs[i] = cur_p->data[i].p;
         if (cur_p->data[i].logit == -INFINITY) {
             // don't transform logits that are -INFINITY
             // (as masked out by e.g. min-p and top-p when using backend sampling)
@@ -3793,21 +3770,20 @@ static void llama_sampler_adaptive_p_apply(struct llama_sampler * smpl, llama_to
     cur_p->selected = idx;
 
     // store the selected token ID for acceptance later
-    ctx->pending_token_id  = cur_p->data[idx].id;
-    ctx->pending_token_idx = idx;
+    ctx->pending_token_id = cur_p->data[idx].id;
+    ctx->pending_prob     = ctx->original_probs[idx];
 }
 
 static void llama_sampler_adaptive_p_accept(struct llama_sampler * smpl, llama_token token) {
     auto * ctx = (llama_sampler_adaptive_p *) smpl->ctx;
     if (ctx->pending_token_id == token) {
         GGML_ASSERT(ctx->pending_token_id != LLAMA_TOKEN_NULL);
-        GGML_ASSERT(ctx->pending_token_idx != -1);
         // update EMA with the original probability of the selected token
-        ctx->weighted_sum = ctx->original_probs[ctx->pending_token_idx] + ctx->decay * ctx->weighted_sum;
+        ctx->weighted_sum = ctx->pending_prob + ctx->decay * ctx->weighted_sum;
         ctx->total_weight = 1.0f + ctx->decay * ctx->total_weight;
     }
     ctx->pending_token_id = LLAMA_TOKEN_NULL;
-    ctx->pending_token_idx = -1;
+    ctx->pending_prob = 0.0f;
 }
 
 static void llama_sampler_adaptive_p_reset(struct llama_sampler * smpl) {
@@ -3818,23 +3794,19 @@ static void llama_sampler_adaptive_p_reset(struct llama_sampler * smpl) {
     ctx->weighted_sum      = ctx->target / (1.0f - ctx->decay);
     ctx->total_weight      = 1.0f / (1.0f - ctx->decay);
     ctx->pending_token_id  = LLAMA_TOKEN_NULL;
-    ctx->pending_token_idx = -1;
+    ctx->pending_prob     = 0.0f;
     ctx->seed_cur          = get_rng_seed(ctx->seed);
     ctx->rng.seed(ctx->seed_cur);
 }
 
 static struct llama_sampler * llama_sampler_adaptive_p_clone(const struct llama_sampler * smpl) {
-    const auto * ctx  = (const llama_sampler_adaptive_p *) smpl->ctx;
-    auto * result     = llama_sampler_init_adaptive_p(ctx->target, ctx->decay, ctx->seed);
-    auto * result_ctx = (llama_sampler_adaptive_p *) result->ctx;
-
-    // copy everything (target, decay, seed, and RNG are already set)
-    result_ctx->weighted_sum      = ctx->weighted_sum;
-    result_ctx->total_weight      = ctx->total_weight;
-    result_ctx->pending_token_id  = ctx->pending_token_id;
-    result_ctx->pending_token_idx = ctx->pending_token_idx;
-
-    return result;
+    const auto * ctx = (const llama_sampler_adaptive_p *) smpl->ctx;
+    // Both the advanced RNG and the pending token's probability belong to
+    // the snapshot, including when it is taken between apply and accept.
+    return llama_sampler_init(smpl->iface, new llama_sampler_adaptive_p {
+        ctx->target, ctx->decay, ctx->seed, ctx->seed_cur, ctx->rng,
+        ctx->weighted_sum, ctx->total_weight, {}, ctx->pending_token_id, ctx->pending_prob
+    });
 }
 
 static void llama_sampler_adaptive_p_free(struct llama_sampler * smpl) {
@@ -3875,7 +3847,7 @@ struct llama_sampler * llama_sampler_init_adaptive_p(
             /* .total_weight      = */ 1.0f / (1.0f - clamped_decay),
             /* .original_probs    = */ {},
             /* .pending_token_id  = */ LLAMA_TOKEN_NULL,
-            /* .pending_token_idx = */ -1
+            /* .pending_prob      = */ 0.0f
         }
     );
 }

@@ -2750,12 +2750,13 @@ static int ggml_cuda_try_prefill_gate_up(ggml_backend_cuda_context & ctx, ggml_c
     auto * a = graph->nodes[i];
     auto * b = graph->nodes[i + 1];
     if (ggml_cuda_mm_has_scales(a) || ggml_cuda_mm_has_scales(b) || !ggml_cuda_mmdq_gate_up_supported(a, b)) { return 0; }
+    // Keep the MMQ dispatch check below for each projection. Only combine
+    // intermediate batch sizes that already run the F16 MMDQ path.
+    if (a->ne[1] < 385) { return 0; }
     if (mode < 0) {
         if (a->src[0]->type != GGML_TYPE_Q4_K || b->src[0]->type != GGML_TYPE_Q4_K ||
-                a->src[0]->ne[0] != 6656 || a->ne[0] != 19968 || a->ne[1] < 1023 || a->ne[1] > 1024 ||
+                a->src[0]->ne[0] != 6656 || a->ne[0] != 19968 || a->ne[1] > 1024 ||
                 ggml_cuda_mmdq_layout(a->src[1])) { return 0; }
-    } else if (a->ne[1] < 1023) {
-        return 0;
     }
     auto * activation = graph->nodes[i + 2];
     const ggml_tensor * gate = nullptr;

@@ -61,10 +61,13 @@ size_t ggml_cuda_mul_mat_q_src1_nbytes(const ggml_tensor * src0, const ggml_tens
 
 // Dense projections in the 6656-wide Muse decoder. Keep the vocabulary matrix
 // and differently shaped draft projections on their existing paths.
+static inline bool ggml_cuda_is_muse_projection_shape(int64_t k, int64_t m) {
+    return (k == 6656 && (m == 256 || m == 4096 || m == 19968)) || (m == 6656 && (k == 4096 || k == 19968));
+}
+
 static inline bool ggml_cuda_is_muse_projection(const ggml_tensor * w) {
-    const int64_t k = w->ne[0], m = w->ne[1];
     return w->type == GGML_TYPE_Q4_K && w->ne[2] == 1 && w->ne[3] == 1 &&
-        ((k == 6656 && (m == 256 || m == 4096 || m == 19968)) || (m == 6656 && (k == 4096 || k == 19968)));
+        ggml_cuda_is_muse_projection_shape(w->ne[0], w->ne[1]);
 }
 
 bool ggml_cuda_should_use_mmq(const ggml_tensor * src0, int cc, int64_t ne11, int64_t n_experts);

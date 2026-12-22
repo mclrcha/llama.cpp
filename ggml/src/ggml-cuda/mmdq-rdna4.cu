@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "mmdq-rdna4.cuh"
+#include "mm.cuh"
 #include "vecdotq.cuh"
 #include "unary.cuh"
 
@@ -253,7 +254,7 @@ static __device__ __forceinline__ void mmdq_store(half * dst, const half2 * y) {
 
 // dst[n, m] = sum_k W[m, k] X[n, k]; W: M rows of K quantized values (nbw bytes per row), X: f16 [N, K], dst row stride ldy.
 // Validated R84 kernel kept verbatim: experimental indexing must not perturb its register allocation/schedule.
-template <ggml_type type, int WM, int WN, bool REUSE, bool EARLY_DEQUANT>
+template <ggml_type type, int WM, int WN, bool REUSE, bool EARLY_DEQUANT, int NJ = 4>
 __launch_bounds__(WM*WN*WARP_SIZE, 1)
 static __global__ void mmdq_rdna4(
         const char * __restrict__ W, const half * __restrict__ X, float * __restrict__ dst,
@@ -263,7 +264,7 @@ static __global__ void mmdq_rdna4(
     typedef mmdq_half8  half8;
     typedef mmdq_float8 float8;
     constexpr int BM  = 64*WM;
-    constexpr int BN  = 64*WN;
+    constexpr int BN  = 16*NJ*WN; // NJ token tiles per wave, four for a full block
     constexpr int TPR = WM*WN*WARP_SIZE/BM; // threads per weight row
     constexpr int VPT = BK/TPR;             // values per thread and step
     static_assert(VPT == 8 || VPT == 16, "bad tile");
@@ -287,29 +288,29 @@ static __global__ void mmdq_rdna4(
     half * sa_st[2] = {sA[0] + ar*SA + VPT*ap, sA[1] + ar*SA + VPT*ap};
 
     // Activations: B operand of token tile j holds values [16 s + 8 h, 16 s + 8 h + 8) of each step half s.
-    const half * xb[4];
+    const half * xb[NJ];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        xb[j] = X + int64_t(min(n0 + 64*wn + 16*j + l16, N - 1))*K + 8*h;
+    for (int j = 0; j < NJ; ++j) {
+        xb[j] = X + int64_t(min(n0 + 16*NJ*wn + 16*j + l16, N - 1))*K + 8*h;
     }
 
-    float8 acc[4][4];
+    float8 acc[4][NJ];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < NJ; ++j) {
             acc[i][j] = float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         }
     }
 
     const int nsteps = K/BK; // multiple of 8
     mmdq_raw<type, VPT> raw;
-    half8 b0[4][2];
-    half8 b1[4][2];
+    half8 b0[NJ][2];
+    half8 b1[NJ][2];
 
-    const auto load_b = [&](half8 (&b)[4][2], const int t) {
+    const auto load_b = [&](half8 (&b)[NJ][2], const int t) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < NJ; ++j) {
 #pragma unroll
             for (int s2 = 0; s2 < 2; ++s2) {
                 b[j][s2] = *(const half8 *) (xb[j] + t*BK + 16*s2);
@@ -320,7 +321,7 @@ static __global__ void mmdq_rdna4(
     // Step t: WMMA on the weights in sA[t & 1] and the activations in bc, while the activations of step t + 1 load into bn
     // and the weights of step t + 1 are dequantized into the other buffer. The two register sets alternate (no copies),
     // so every load has a whole step of WMMA to arrive.
-    const auto step = [&](const int t, const half8 (&bc)[4][2], half8 (&bn)[4][2]) {
+    const auto step = [&](const int t, const half8 (&bc)[NJ][2], half8 (&bn)[NJ][2]) {
         const bool more = t + 1 < nsteps;
         if (more) {
             mmdq_load<type, VPT, REUSE>(raw, wrow + int64_t((t + 1) >> 3)*mmdq_block_bytes<type>(), (t + 1) & 7, ap);
@@ -346,7 +347,7 @@ static __global__ void mmdq_rdna4(
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < NJ; ++j) {
                     acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af[i], bc[j][s2], acc[i][j]);
                 }
             }
@@ -393,8 +394,8 @@ static __global__ void mmdq_rdna4(
             continue;
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int n = n0 + 64*wn + 16*j + l16;
+        for (int j = 0; j < NJ; ++j) {
+            const int n = n0 + 16*NJ*wn + 16*j + l16;
             if (n >= N) {
                 continue;
             }
@@ -684,6 +685,26 @@ bool ggml_cuda_mmdq_rdna4_supported(const ggml_tensor * src0, const ggml_tensor 
 #endif // defined(GGML_USE_HIP)
 }
 
+// A full block covers four waves of four 16-token tiles. A short last block
+// needs fewer accumulator registers and WMMA instructions. Split only along N,
+// preserving the K reduction and the 256 threads that dequantize each block.
+template <typename F>
+static void mmdq_launch_columns(int n, bool split, const F & launch) {
+    const int tail = n % 256;
+    const int head = split && n >= 385 && n <= 1024 && tail <= 192 ? n - tail : n;
+    launch(std::integral_constant<int, 4>{}, 0, head);
+    if (head == n) {
+        return;
+    }
+    if (tail <= 64) {
+        launch(std::integral_constant<int, 1>{}, head, tail);
+    } else if (tail <= 128) {
+        launch(std::integral_constant<int, 2>{}, head, tail);
+    } else {
+        launch(std::integral_constant<int, 3>{}, head, tail);
+    }
+}
+
 template <ggml_type type, int WM, int WN, bool EXPERIMENTAL>
 static void mmdq_rdna4_launch_k32(const char * W, const half * X, float * dst, const int M, const int N, const int K,
         const int64_t nbw, const int64_t ldy, int layout, int group, bool packed_w, cudaStream_t stream) {
@@ -698,6 +719,14 @@ static void mmdq_rdna4_launch_k32(const char * W, const half * X, float * dst, c
                     if constexpr (EXPERIMENTAL) {
                         mmdq_rdna4_experimental<type, WM, WN, true, true><<<grid, block, 0, stream>>>(W, X, dst, M, N, K, nbw, ldy, layout, group, packed_w);
                     } else {
+                        if constexpr (WM == 2 && WN == 4) {
+                            mmdq_launch_columns(N, ggml_cuda_is_muse_projection_shape(K, M), [&](auto tiles, int start, int count) {
+                                const dim3 part(grid.x, (count + 255)/256);
+                                mmdq_rdna4<type, WM, WN, true, true, decltype(tiles)::value><<<part, block, 0, stream>>>(
+                                    W, X + int64_t(start)*K, dst + int64_t(start)*ldy, M, count, K, nbw, ldy);
+                            });
+                            return;
+                        }
                         mmdq_rdna4<type, WM, WN, true, true><<<grid, block, 0, stream>>>(W, X, dst, M, N, K, nbw, ldy);
                     }
                     return;
@@ -832,14 +861,14 @@ void ggml_cuda_mmdq_rdna4_f16(ggml_backend_cuda_context & ctx, const ggml_tensor
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <ggml_type GATE, ggml_type UP, bool compact = false>
+template <ggml_type GATE, ggml_type UP, bool compact = false, int NJ = 4>
 __launch_bounds__(compact ? 256 : 512, 1)
 static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, const half * x, half * dst,
         int M, int N, int K, int64_t nbg, int64_t nbu, int input_layout, int output_layout) {
 #ifdef MMDQ_RDNA4_AVAILABLE
     // For dense Muse Q4_K, four waves per 32 rows give each lane 16
     // consecutive weights. The paired projections share the same activation.
-    constexpr int BM = 64, BN = compact ? 256 : 512, SA = 40, VPT = compact ? 16 : 8;
+    constexpr int BM = 64, BN = compact ? 64*NJ : 512, SA = 40, VPT = compact ? 16 : 8;
     constexpr int threads_per_row = 32/VPT;
     const int lane = threadIdx.x, wave = threadIdx.y, wm = wave%2, wn = wave/2;
     const int l16 = lane%16, h = lane/16, tid = wave*32 + lane, ar = tid/threads_per_row, ap = tid%threads_per_row;
@@ -847,8 +876,8 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
     const bool gate_row = ar < BM;
     const int row = min(m0 + ar%BM, M - 1);
     __shared__ __align__(16) half shared[2][2*BM*SA];
-    mmdq_float8 ag[2][4] = {}, au[2][4] = {};
-    mmdq_half8 b0[4][2], b1[4][2];
+    mmdq_float8 ag[2][NJ] = {}, au[2][NJ] = {};
+    mmdq_half8 b0[NJ][2], b1[NJ][2];
     mmdq_raw<GATE, VPT> rg;
     mmdq_raw<UP, VPT> ru;
     const auto load_weights = [&](int t) {
@@ -872,10 +901,10 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
         }
         mmdq_store<VPT>(shared[t&1] + ar*SA + VPT*ap, values);
     };
-    const auto load_b = [&](mmdq_half8 (&b)[4][2], int t) {
+    const auto load_b = [&](mmdq_half8 (&b)[NJ][2], int t) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int n = min(n0 + 64*wn + 16*j + l16, N - 1);
+        for (int j = 0; j < NJ; ++j) {
+            const int n = min(n0 + 16*NJ*wn + 16*j + l16, N - 1);
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 b[j][s] = *(const mmdq_half8 *) (x + ggml_cuda_mmdq_x_index(n, t*32 + 16*s + 8*h, K, compact ? 0 : input_layout));
@@ -886,7 +915,7 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
     store_weights(0);
     load_b(b0, 0);
     mmdq_lds_barrier();
-    const auto step = [&](int t, const mmdq_half8 (&bc)[4][2], mmdq_half8 (&bn)[4][2]) {
+    const auto step = [&](int t, const mmdq_half8 (&bc)[NJ][2], mmdq_half8 (&bn)[NJ][2]) {
         const bool more = t + 1 < K/32;
         if (more) {
             load_weights(t + 1);
@@ -900,7 +929,7 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
                 const mmdq_half8 g = *(const mmdq_half8 *) (shared[t&1] + offset);
                 const mmdq_half8 u = *(const mmdq_half8 *) (shared[t&1] + BM*SA + offset);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < NJ; ++j) {
                     ag[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(g, bc[j][s], ag[i][j]);
                     au[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(u, bc[j][s], au[i][j]);
                 }
@@ -924,8 +953,8 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
     for (int i = 0; i < 2; ++i) {
         const int m = m0 + 32*wm + 16*i + 8*h;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int n = n0 + 64*wn + 16*j + l16;
+        for (int j = 0; j < NJ; ++j) {
+            const int n = n0 + 16*NJ*wn + 16*j + l16;
             if (m < M && n < N) {
                 mmdq_half8 out;
 #pragma unroll
@@ -955,9 +984,11 @@ static void mmdq_gate_up_dispatch(ggml_type up_type, const char * wg, const char
         int M, int N, int K, int64_t nbg, int64_t nbu, int input_layout, int output_layout, cudaStream_t stream) {
     if constexpr (GATE == GGML_TYPE_Q4_K) {
         if (up_type == GGML_TYPE_Q4_K && !input_layout && !output_layout) {
-            const dim3 grid((M + 63)/64, (N + 255)/256), block(32, 8);
-            mmdq_rdna4_gate_up<GATE, GGML_TYPE_Q4_K, true><<<grid, block, 0, stream>>>(
-                wg, wu, x, dst, M, N, K, nbg, nbu, 0, 0);
+            mmdq_launch_columns(N, M == 19968 && K == 6656, [&](auto tiles, int start, int count) {
+                const dim3 grid((M + 63)/64, (count + 255)/256), block(32, 8);
+                mmdq_rdna4_gate_up<GATE, GGML_TYPE_Q4_K, true, decltype(tiles)::value><<<grid, block, 0, stream>>>(
+                    wg, wu, x + int64_t(start)*K, dst + int64_t(start)*M, M, count, K, nbg, nbu, 0, 0);
+            });
             return;
         }
     }

@@ -951,8 +951,12 @@ static const ggml_type other_types[] = {
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // Muse: 8-token verification, adjacent batch sizes and partially filled prefill tiles.
-    for (int64_t n : {7, 8, 9, 207, 208, 256, 257, 384, 385, 512, 513, 576, 577, 768, 769, 1023, 1024}) {
+    for (int64_t n : {3, 4, 5, 6, 7, 8, 9, 207, 208, 256, 257, 384, 385, 512, 513, 576, 577, 768, 769, 1023, 1024}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, n, 6656, {1, 1}, {1, 1}));
+    }
+    // Two row waves, with one, two or three 16-token tiles per wave in the last workgroup.
+    for (int64_t n : {385, 577, 769, 832, 833, 896, 897, 960, 961}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 6656, {1, 1}, {1, 1}));
     }
     for (int64_t width : {4096, 19968}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, width, 8, 6656, {1, 1}, {1, 1}));

@@ -291,6 +291,38 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                         b->ds = make_half2(0.0f, 0.0f);
                     }
                 }
+#if defined(RDNA4)
+            } else if (std::is_same_v<T, float> && block_size == 1024 && do_multiply && nrows >= 64 &&
+                       ncols == 6656 && mul_ncols_packed.z == 6656 && (!do_add || add_ncols_packed.z == 6656)) {
+                // Keep one Muse row in registers across the reduction. Use the
+                // same 1024-way partition and FMA chain as the strided loop.
+                constexpr int width = 6656;
+                constexpr int count = (width + block_size - 1)/block_size;
+                float values[count];
+                float sum = 0.0f;
+#pragma unroll
+                for (int k = 0; k < count; ++k) {
+                    const int col = tid + k*block_size;
+                    if (col < width) {
+                        values[k] = ggml_cuda_cast<float>(xc[col]);
+                        sum = fmaf(values[k], values[k], sum);
+                    }
+                }
+                sum = block_reduce<block_reduce_method::SUM, block_size>(sum, s_sum);
+                const float scale = rsqrtf(sum / ncols + eps);
+#pragma unroll
+                for (int k = 0; k < count; ++k) {
+                    const int col = tid + k*block_size;
+                    if (col < width) {
+                        const float value = scale * values[k] * mulc[col];
+                        if constexpr (do_add) {
+                            dstc[col] = ggml_cuda_cast<T>(value + ggml_cuda_cast<float>(addc[col]));
+                        } else {
+                            dstc[col] = ggml_cuda_cast<T>(value);
+                        }
+                    }
+                }
+#endif
             } else {
                 float tmp = 0.0f; // partial sum for thread in warp
 

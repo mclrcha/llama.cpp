@@ -74,7 +74,8 @@ static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
+        const llama_tokens & draft,
+        const common_sampler_on_accept & on_accept) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
     std::vector<llama_token> result;
@@ -84,11 +85,17 @@ static std::vector<llama_token> server_accept_replay(
         // the token is discarded - the call is what advances the sampler over this position
         common_sampler_sample(smpl, ctx, idxs[i]);
         common_sampler_accept(smpl, draft[i], true);
+        if (on_accept) {
+            on_accept(draft[i]);
+        }
         result.push_back(draft[i]);
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
     common_sampler_accept(smpl, id, true);
+    if (on_accept) {
+        on_accept(id);
+    }
     result.push_back(id);
 
     return result;
@@ -103,7 +110,8 @@ static std::vector<llama_token> server_sample_and_accept_synth(
         const llama_tokens & draft,
         const std::vector<double> & synth_probs,
         std::mt19937 & rng,
-        bool is_replay) {
+        bool is_replay,
+        const common_sampler_on_accept & on_accept) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(synth_probs.size() >= draft.size());
 
@@ -122,17 +130,26 @@ static std::vector<llama_token> server_sample_and_accept_synth(
             // the last replay token is from the target and must advance both
             const bool is_replay_target = is_replay && i + 1 == draft.size();
             common_sampler_accept(smpl, draft[i], is_replay_target);
+            if (on_accept) {
+                on_accept(draft[i]);
+            }
             result.push_back(draft[i]);
             continue;
         }
 
         common_sampler_accept(smpl, id, true);
+        if (on_accept) {
+            on_accept(id);
+        }
         result.push_back(id);
         return result;
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
     common_sampler_accept(smpl, id, true);
+    if (on_accept) {
+        on_accept(id);
+    }
     result.push_back(id);
 
     return result;
@@ -5410,9 +5427,30 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // Save post-sampling probabilities before sampling the next position
+            // overwrites the candidates. A checkpoint replay gets its own results.
+            std::vector<completion_token_output> post_probs;
+            common_sampler_on_accept on_accept;
+            if (slot.task->params.sampling.n_probs > 0 && slot.task->params.post_sampling_probs) {
+                post_probs.reserve(n_draft + 1);
+                on_accept = [&](llama_token id) {
+                    const int idx = spec_i_batch[post_probs.size()];
+                    post_probs.emplace_back();
+                    auto & token = post_probs.back();
+                    token.tok = id;
+                    token.prob = 1.0f;
+                    populate_token_probs(slot, token, true, params_base.special, idx);
+                };
+            }
+
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5426,23 +5464,19 @@ private:
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay, on_accept);
                 } else if (slot.spec_is_replay) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, on_accept);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, on_accept);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, on_accept);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                GGML_ASSERT(!on_accept || post_probs.size() == accepted.size());
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5521,8 +5555,10 @@ private:
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                if (on_accept) {
+                    result.prob  = post_probs[i].prob;
+                    result.probs = std::move(post_probs[i].probs);
+                } else if (slot.task->params.sampling.n_probs > 0) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 

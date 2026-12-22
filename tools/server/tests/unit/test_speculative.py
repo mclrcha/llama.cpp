@@ -231,6 +231,30 @@ def test_multi_requests_parallel(n_slots: int, n_requests: int):
         assert match_regex("(wise|kind|owl|answer)+", res.body["content"])
 
 
+def test_draft_post_sampling_probs():
+    # Check every position, including accepted drafts and the extra target token.
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "I believe the meaning of life is",
+        "temperature": 1.0,
+        "top_k": 8,
+        "top_p": 1.0,
+        "n_predict": 16,
+        "ignore_eos": True,
+        "n_probs": 8,
+        "post_sampling_probs": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    rows = res.body["completion_probabilities"]
+    assert len(rows) == 16
+    for row in rows:
+        top = row["top_probs"]
+        assert 0 < len(top) <= 8
+        assert sum(tok["prob"] for tok in top) == pytest.approx(1.0, abs=1e-5)
+        assert any(tok["id"] == row["id"] and tok["prob"] == row["prob"] for tok in top)
+
+
 def test_draft_token_probs():
     # tokens accepted from the draft must carry the target model's probabilities,
     # same as without speculative decoding (#24271)

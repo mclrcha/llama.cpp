@@ -280,8 +280,9 @@ set_tests_properties(
 
 # To avoid recreating the model use the fixture exclude any option:
 # -FA "^speculative-model$"
+# The synthetic vocabulary has no EOG token by default.
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
-    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf" --override-kv tokenizer.ggml.eos_token_id=int:2)
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 # Test context state handling across all architectures, using the generated dummy models

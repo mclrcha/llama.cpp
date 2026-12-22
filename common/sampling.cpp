@@ -122,6 +122,14 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    // Samplers such as XTC advance the view past the first candidate. Keep
+    // that offset while rebasing the view onto the snapshot's own storage.
+    void copy_candidates(const common_sampler & src) {
+        cur = src.cur;
+        cur_p = src.cur_p;
+        cur_p.data = cur.empty() || !src.cur_p.data ? nullptr : cur.data() + (src.cur_p.data - src.cur.data());
+    }
+
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
@@ -524,16 +532,19 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * clone = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
         /* .rng     = */ gsmpl->rng,
+        /* .t_total_us = */ gsmpl->t_total_us,
     };
+    clone->copy_candidates(*gsmpl);
+    return clone;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -550,9 +561,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->copy_candidates(*src);
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 }
@@ -893,7 +902,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, const common_sampler_on_accept & on_accept) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -907,6 +916,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
         common_sampler_accept(gsmpl, id, true);
 
+        if (on_accept) {
+            on_accept(id);
+        }
         result.push_back(id);
 
         // do not accept draft tokens after an EOG - they are not output but would stay in the context
@@ -921,6 +933,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
         common_sampler_accept(gsmpl, id, true);
 
+        if (on_accept) {
+            on_accept(id);
+        }
         result.push_back(id);
     }
 
@@ -939,7 +954,7 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
-std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first, const common_sampler_on_accept & on_accept) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
@@ -1000,7 +1015,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
+            if (on_accept) {
+                on_accept(draft[i]);
+            }
             result.push_back(draft[i]);
+            // Match ordinary verification: never accept a further draft
+            // position after EOG. A trailing EOG can still be replayed.
+            if (i + 1 < draft.size() && llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx)), draft[i])) {
+                break;
+            }
             continue;
         }
 
@@ -1029,6 +1052,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         }
 
         common_sampler_accept(gsmpl, id, true);
+        if (on_accept) {
+            on_accept(id);
+        }
         result.push_back(id);
 
         break;
@@ -1039,6 +1065,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
         common_sampler_accept(gsmpl, id, true);
 
+        if (on_accept) {
+            on_accept(id);
+        }
         result.push_back(id);
     }
 
@@ -1073,16 +1102,17 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
 
     auto * res = &gsmpl->cur_p;
 
-    if (do_sort && !res->sorted) {
-        // remember the selected token before sorting
-        const llama_token id = res->data[res->selected].id;
+    if (do_sort && !res->sorted && res->size > 0) {
+        // A backend can supply candidates without selecting a token in the view.
+        const bool selected = res->selected >= 0 && size_t(res->selected) < res->size;
+        const llama_token id = selected ? res->data[res->selected].id : LLAMA_TOKEN_NULL;
 
         std::sort(res->data, res->data + res->size, [](const llama_token_data & a, const llama_token_data & b) {
             return a.p > b.p;
         });
 
         // restore the selected token after sorting
-        for (size_t i = 0; i < res->size; ++i) {
+        for (size_t i = 0; selected && i < res->size; ++i) {
             if (res->data[i].id == id) {
                 res->selected = i;
                 break;

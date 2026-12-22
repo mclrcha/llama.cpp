@@ -65,6 +65,51 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
+    // XTC advances the candidate view within its backing vector. Both clone
+    // and copy must own the candidates and preserve this nonzero offset.
+    {
+        common_params_sampling xtc = sampling;
+        xtc.samplers = { COMMON_SAMPLER_TYPE_XTC, COMMON_SAMPLER_TYPE_TEMPERATURE };
+        xtc.xtc_probability = 1.0f;
+        xtc.xtc_threshold   = 0.0f;
+        xtc.min_keep        = 1;
+        common_sampler_ptr src(common_sampler_init(model_tgt, xtc));
+        common_sampler_ptr dst(common_sampler_init(model_tgt, xtc));
+        // Sorting is also allowed before any position has been sampled.
+        if (common_sampler_get_candidates(src.get(), true)->size != 0) {
+            LOG_ERR("new sampler returned stale candidates\n");
+            return 1;
+        }
+        common_sampler_sample(src.get(), ctx_tgt, -1);
+        const auto * active = common_sampler_get_candidates(src.get(), false);
+        common_sampler_ptr clone(common_sampler_clone(src.get()));
+        common_sampler_copy(src.get(), dst.get());
+        const auto * cloned = common_sampler_get_candidates(clone.get(), false);
+        const auto * copied = common_sampler_get_candidates(dst.get(), false);
+        if (active->size != 1 || cloned->size != 1 || copied->size != 1 ||
+                active->data == cloned->data || active->data == copied->data ||
+                active->data[0].id != cloned->data[0].id || active->data[0].id != copied->data[0].id) {
+            LOG_ERR("sampler snapshot lost or aliased the XTC candidate view\n");
+            return 1;
+        }
+    }
+
+    // An accepted end-of-generation token must stop verification before a
+    // later draft position can enter the sampler history or the KV cache.
+    const llama_token eos = llama_vocab_eos(vocab);
+    if (eos != LLAMA_TOKEN_NULL && llama_vocab_is_eog(vocab, eos)) {
+        common_sampler_ptr verifier(common_sampler_clone(smpl.get()));
+        std::vector<llama_token_data> q(dist_tgt->data, dist_tgt->data + dist_tgt->size);
+        llama_tokens seen;
+        const auto accepted = common_sampler_sample_and_accept_n_rejection(
+            verifier.get(), ctx_tgt, { -1, -1, -1 }, { eos, eos }, { q, q }, false,
+            [&](llama_token id) { seen.push_back(id); });
+        if (accepted != llama_tokens{ eos } || seen != accepted) {
+            LOG_ERR("verification continued after an accepted end-of-generation token\n");
+            return 1;
+        }
+    }
+
     std::mt19937 rng(18);
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 

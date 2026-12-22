@@ -586,6 +586,25 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
+#if defined(GGML_USE_HIP)
+    // Adapted from @PavelStoyan0v and stew675/llama-cpp-rdna-boosts#595.
+    // The usual ncols2 test already checked the shared mask and alignment.
+    // Restrict whole-tile GQA16 to a full Muse microbatch. In particular,
+    // small batches can use a split KV reduction whose order must be kept.
+    if constexpr (DKQ == 128 && DV == 128 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+        const ggml_tensor * q = dst->src[0];
+        const ggml_tensor * k = dst->src[1];
+        const ggml_tensor * v = dst->src[2];
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && ncols2 == 8 && q->ne[1] == 1024 && q->ne[2] == 32 && q->ne[3] == 1 &&
+            k->ne[2] == 2 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+            !dst->src[4] && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+            ggml_get_op_params_f32(dst, 2) == 0.0f) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 16, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
+#endif
+
     switch (ncols2) {
         case 8:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);

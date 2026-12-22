@@ -111,12 +111,18 @@ for type_k in TYPES_KV_MMA:
                             continue
                         if head_size_kq == 576 and ncols2 not in (4, 16, 32): # Deepseek, GLM 4.7 Flash
                             continue
-                        if head_size_kq not in (192, 320, 576) and ncols2 in (16, 32):
+                        muse = (head_size_kq == 128 and ncols1 == 4 and ncols2 == 16 and
+                                type_k == type_v == "GGML_TYPE_F16")
+                        if head_size_kq not in (192, 320, 576) and ncols2 in (16, 32) and not muse:
                             continue
                         head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
+                        if muse:
+                            f.write("#if defined(GGML_USE_HIP)\n")
                         f.write(SOURCE_FATTN_MMA_CASE.format(
                             ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v,
                             type_k=type_k, type_v=type_v))
+                        if muse:
+                            f.write("#endif\n")
 
 for type in TYPES_MMQ:
     with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:

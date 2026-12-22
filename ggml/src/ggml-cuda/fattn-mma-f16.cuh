@@ -577,6 +577,12 @@ static __device__ __forceinline__ float flash_attn_ext_f16_add_bias(
     }
 }
 
+// Only the RDNA4 dense prefill dispatch in fattn.cu instantiates this tile.
+// Four tokens times one GQA group fill the 64 columns of a workgroup.
+static constexpr __host__ __device__ bool ggml_cuda_fattn_muse_tile(int dkq, int dv, int ncols1, int ncols2) {
+    return dkq == 128 && dv == 128 && ncols1 == 4 && ncols2 == 16;
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
@@ -688,6 +694,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
 #pragma unroll
                 for (int k_KQ_0 = k0_start; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
+#if defined(RDNA4)
+                    // Keep the LDS reads of each group of 16 keys with its WMMAs.
+                    // Hoisting all four groups at once exhausts the register budget.
+                    if constexpr (ggml_cuda_fattn_muse_tile(DKQ, DV, ncols1, ncols2)) {
+                        if (k_KQ_0 == 0) {
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
+                    }
+#endif
                     T_A_KQ K_A;
                     load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
                     if constexpr (cols_per_warp == 8) {
@@ -967,22 +982,34 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
 #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
-        if constexpr (std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>) {
-            const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[0], KQ_max_scale[0]);
+        // A D128 wave owns one running maximum per lane. Skip the
+        // accumulator update only if every multiplier is exactly one.
+        // Leave the FP32 sum and its rounding above unchanged.
+        bool rescale = true;
+#if defined(RDNA4)
+        if constexpr (ggml_cuda_fattn_muse_tile(DKQ, DV, ncols1, ncols2)) {
+            static_assert(cols_per_thread == 1, "expected one softmax per lane");
+            rescale = __any(KQ_max_scale[0] != 1.0f);
+        }
+#endif
+        if (rescale) {
+            if constexpr (std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>) {
+                const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[0], KQ_max_scale[0]);
 #pragma unroll
-            for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
+                for (int i = 0; i < (DVp/2)/T_C_VKQ::J; ++i) {
 #pragma unroll
-                for (int l = 0; l < T_C_VKQ::ne; ++l) {
-                    VKQ_C[i].x[l] *= KQ_max_scale_h2;
+                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                        VKQ_C[i].x[l] *= KQ_max_scale_h2;
+                    }
                 }
-            }
-        } else {
-            static_assert(std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>, "bad VKQ type");
+            } else {
+                static_assert(std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>, "bad VKQ type");
 #pragma unroll
-            for (int i = 0; i < DVp/T_C_VKQ::J; ++i) {
+                for (int i = 0; i < DVp/T_C_VKQ::J; ++i) {
 #pragma unroll
-                for (int l = 0; l < T_C_VKQ::ne; ++l) {
-                    VKQ_C[i].x[l] *= KQ_max_scale[0];
+                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                        VKQ_C[i].x[l] *= KQ_max_scale[0];
+                    }
                 }
             }
         }
@@ -2071,6 +2098,23 @@ static __global__ void flash_attn_ext_f16(
         KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
     }
 
+#if defined(RDNA4)
+    if constexpr (ggml_cuda_fattn_muse_tile(DKQ, DV, ncols1, ncols2)) {
+        // One block per four prompt tokens and KV head. Keeping the
+        // Stream-K split and fixup code out of this specialization avoids
+        // spilling the running accumulators and the query fragments.
+        const int jt = blockIdx.x;
+        const int kv = blockIdx.z;
+        const int q0 = kv*ncols2;
+        const int stop = KV_max ? KV_max[jt]/nbatch_fa : iter_k;
+        flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, false, false, false, false, false, false, T_K, T_V>
+            (Q + s02*q0, K + s12*kv, V + s22*kv, mask, nullptr, nullptr,
+             (float2 *) dst + q0*(DV/2), nullptr, scale, 1.0f, 0.0f, ne01, 32, ncols2, ne11,
+             s01, s02, s11, stride_V, s31, bias, jt, 0, 0, stop, iter_k);
+        return;
+    }
+#endif
+
     // kbc == k block continuous, current index in continuous ijk space.
     int       kbc      = int64_t(blockIdx.x + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
     const int kbc_stop = int64_t(blockIdx.x + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
@@ -2303,6 +2347,17 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
         }
     }
 
+#if defined(GGML_USE_HIP)
+    if constexpr (ggml_cuda_fattn_muse_tile(DKQ, DV, ncols1, ncols2)) {
+        // Use the ordinary (query tile, 1, KV head) grid. A single block
+        // walks all keys in order, as in the full 1024-token baseline.
+        launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+            (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true,
+             /* stream_k */ false, /* use_sparse */ false, warp_size_host, /* async_kv_preload */ false,
+             /* parallel_blocks_fixed */ 1);
+        return;
+    }
+#endif
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);

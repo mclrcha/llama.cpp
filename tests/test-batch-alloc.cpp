@@ -495,12 +495,20 @@ static void test_mixed(testing & t) {
         auto * src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 64);
         auto * dst = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 4);
         ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
-        for (int pass = 0; pass < 2; ++pass) {
+        for (int pass = 0; pass < 3; ++pass) {
             bb.b.clear();
             const float rows[] = { 10.0f + pass, 11, 20, 21, 30, 31, 40, 41 };
             ggml_backend_tensor_set(src, rows, 0, sizeof(rows));
+            // Start with a borrowed row, then switch to tensor storage and append a host row.
+            if (pass == 2) {
+                t.assert_true(bb.b.borrow_embd(rows));
+            }
             for (int i = 0; i < 4; ++i) {
-                t.assert_equal(i, llama_batch_ext_add_embd_tensor(&bb.b, i%2, src, i, 1));
+                if (pass == 2 && (i == 0 || i == 3)) {
+                    t.assert_equal(i, llama_batch_ext_add_embd(&bb.b, i%2, { rows + 2*i, 1, 2 }));
+                } else {
+                    t.assert_equal(i, llama_batch_ext_add_embd_tensor(&bb.b, i%2, src, i, 1));
+                }
                 const llama_pos pos = i/2;
                 bb.b.set_token_pos(i, &pos);
             }

@@ -947,6 +947,7 @@ struct test_lightning_indexer_gather : public test_lightning_indexer {
     test_lightning_indexer_gather(int64_t n, int64_t tokens) :
         test_lightning_indexer(128, 4, n, tokens, 1, 1, GGML_TYPE_Q8_0) {}
 
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
     bool run_whole_graph() override { return true; }
     std::string op_desc(ggml_tensor *) override { return "LIGHTNING_INDEXER_GATHER"; }
 
@@ -1132,6 +1133,7 @@ struct test_flash_attn_qsa : public test_case {
     test_flash_attn_qsa(int64_t n, bool contiguous) :
         selection(GGML_TYPE_F16, 33024, 4, 8320, 512, 3, true, n, 1, 1, contiguous, true) {}
 
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
     bool run_whole_graph() override { return true; }
     std::string vars() override { return selection.vars(); }
     std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_QSA"; }

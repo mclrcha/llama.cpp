@@ -767,7 +767,6 @@ static void mmdq_rdna4_switch_cfg(const char * W, const half * X, float * dst, c
 void ggml_cuda_mmdq_rdna4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
-    const int M = src0->ne[1];
     const int K = src0->ne[0];
     const int N = src1->ne[1];
     const int layout = ggml_cuda_mmdq_layout(src1);
@@ -800,6 +799,17 @@ void ggml_cuda_mmdq_rdna4(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         }
     }
 
+    ggml_cuda_mmdq_rdna4_f16(ctx, src0, src1, dst, x16);
+}
+
+void ggml_cuda_mmdq_rdna4_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const ggml_tensor * src1, ggml_tensor * dst, const half * x16) {
+    cudaStream_t stream = ctx.stream();
+    const int M = src0->ne[1];
+    const int K = src0->ne[0];
+    const int N = src1->ne[1];
+    const int layout = ggml_cuda_mmdq_layout(src1);
+
     const char * W = (const char *) src0->data;
     static const bool repack = [] { const char * e = getenv("GGML_HIP_MMDQ_REPACK_Q5"); return e && std::atoi(e) != 0; }();
     ggml_cuda_pool_alloc<uint32_t> wpack(ctx.pool());
@@ -822,14 +832,17 @@ void ggml_cuda_mmdq_rdna4(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <ggml_type GATE, ggml_type UP>
-__launch_bounds__(512, 1)
+template <ggml_type GATE, ggml_type UP, bool compact = false>
+__launch_bounds__(compact ? 256 : 512, 1)
 static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, const half * x, half * dst,
         int M, int N, int K, int64_t nbg, int64_t nbu, int input_layout, int output_layout) {
 #ifdef MMDQ_RDNA4_AVAILABLE
-    constexpr int BM = 64, BN = 512, SA = 40, VPT = 8;
+    // For dense Muse Q4_K, four waves per 32 rows give each lane 16
+    // consecutive weights. The paired projections share the same activation.
+    constexpr int BM = 64, BN = compact ? 256 : 512, SA = 40, VPT = compact ? 16 : 8;
+    constexpr int threads_per_row = 32/VPT;
     const int lane = threadIdx.x, wave = threadIdx.y, wm = wave%2, wn = wave/2;
-    const int l16 = lane%16, h = lane/16, tid = wave*32 + lane, ar = tid/4, ap = tid%4;
+    const int l16 = lane%16, h = lane/16, tid = wave*32 + lane, ar = tid/threads_per_row, ap = tid%threads_per_row;
     const int m0 = blockIdx.x*BM, n0 = blockIdx.y*BN;
     const bool gate_row = ar < BM;
     const int row = min(m0 + ar%BM, M - 1);
@@ -865,7 +878,7 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
             const int n = min(n0 + 64*wn + 16*j + l16, N - 1);
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
-                b[j][s] = *(const mmdq_half8 *) (x + ggml_cuda_mmdq_x_index(n, t*32 + 16*s + 8*h, K, input_layout));
+                b[j][s] = *(const mmdq_half8 *) (x + ggml_cuda_mmdq_x_index(n, t*32 + 16*s + 8*h, K, compact ? 0 : input_layout));
             }
         }
     };
@@ -892,13 +905,20 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
                     au[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(u, bc[j][s], au[i][j]);
                 }
             }
+            if (compact && s == 0 && more) {
+                store_weights(t + 1);
+            }
         }
-        if (more) { store_weights(t + 1); }
+        if (!compact && more) { store_weights(t + 1); }
         mmdq_lds_barrier();
     };
-    for (int t = 0; t < K/32; t += 2) {
+    for (int t = 0; t < K/32 - (compact ? 2 : 0); t += 2) {
         step(t, b0, b1);
         step(t + 1, b1, b0);
+    }
+    if constexpr (compact) {
+        step(K/32 - 2, b0, b1);
+        step(K/32 - 1, b1, b0);
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -913,7 +933,7 @@ static __global__ void mmdq_rdna4_gate_up(const char * wg, const char * wu, cons
                     const float value = ggml_cuda_op_silu_single(ag[i][j][r])*au[i][j][r];
                     out[r] = ggml_cuda_cast<half>(value > 65504.0f ? 65504.0f : (value < -65504.0f ? -65504.0f : value));
                 }
-                *(mmdq_half8 *) (dst + ggml_cuda_mmdq_x_index(n, m, M, output_layout)) = out;
+                *(mmdq_half8 *) (dst + ggml_cuda_mmdq_x_index(n, m, M, compact ? 0 : output_layout)) = out;
             }
         }
     }
@@ -933,6 +953,14 @@ bool ggml_cuda_mmdq_gate_up_supported(const ggml_tensor * gate, const ggml_tenso
 template <ggml_type GATE>
 static void mmdq_gate_up_dispatch(ggml_type up_type, const char * wg, const char * wu, const half * x, half * dst,
         int M, int N, int K, int64_t nbg, int64_t nbu, int input_layout, int output_layout, cudaStream_t stream) {
+    if constexpr (GATE == GGML_TYPE_Q4_K) {
+        if (up_type == GGML_TYPE_Q4_K && !input_layout && !output_layout) {
+            const dim3 grid((M + 63)/64, (N + 255)/256), block(32, 8);
+            mmdq_rdna4_gate_up<GATE, GGML_TYPE_Q4_K, true><<<grid, block, 0, stream>>>(
+                wg, wu, x, dst, M, N, K, nbg, nbu, 0, 0);
+            return;
+        }
+    }
     const dim3 grid((M + 63)/64, (N + 511)/512), block(32, 16);
 #define MMDQ_GATE_UP_CASE(TYPE) \
     case TYPE: mmdq_rdna4_gate_up<GATE, TYPE><<<grid, block, 0, stream>>>( \
@@ -954,8 +982,10 @@ void ggml_cuda_mmdq_gate_up(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int layout = ggml_cuda_mmdq_layout(src);
     half * x = nullptr;
 #if defined(GGML_USE_HIP)
-    // The output slot is already reserved. Do not evict it while preparing the input.
-    for (int slot = 0; slot < ggml_hip_mmq_cache::nslots; ++slot) {
+    // A captured graph must not retain an input from a growable cache slot.
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    CUDA_CHECK(hipStreamIsCapturing(ctx.stream(), &status));
+    for (int slot = 0; status == hipStreamCaptureStatusNone && slot < ggml_hip_mmq_cache::nslots; ++slot) {
         if (ctx.mmdq_cache.layout[slot] == layout &&
                 ggml_hip_mmvq_cache::same_data(ctx.mmdq_cache.src[slot], src) &&
                 ctx.mmdq_cache.size[slot] >= ggml_nbytes(src)/2) {

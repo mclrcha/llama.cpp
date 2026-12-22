@@ -4628,6 +4628,33 @@ struct test_prefill_norm_gate : public test_case {
     }
 };
 
+// A small version of a dense gate/up/down block. On RDNA4 set
+// GGML_HIP_MMDQ_GATE_UP=1 to force the paired path outside Muse shapes.
+struct test_prefill_gate_up : public test_case {
+    const bool separate;
+    const bool external;
+    const int64_t tokens;
+
+    test_prefill_gate_up(bool separate, bool external, int64_t tokens)
+        : separate(separate), external(external), tokens(tokens) {}
+
+    bool run_whole_graph() override { return true; }
+    int eval_runs() override { return 4; }
+    std::string op_desc(ggml_tensor *) override { return "PREFILL_GATE_UP"; }
+    std::string vars() override { return VARS_TO_STR3(separate, external, tokens); }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, tokens);
+        auto * gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 256), x);
+        auto * up = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 256), x);
+        auto * act = separate ? ggml_mul(ctx, ggml_silu(ctx, gate), up) : ggml_swiglu_split(ctx, gate, up);
+        auto * out = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 48), act);
+        // An external reader must prevent eliding a projection.
+        return external ? ggml_concat(ctx, out, up, 0) : out;
+    }
+};
+
 struct test_prefill_silu : public test_case {
     const ggml_type type;
     const int64_t k, tokens, m;
@@ -4737,6 +4764,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (bool separate : {false, true}) {
             test_cases.emplace_back(new test_prefill_silu(type, 512, 1024, 48, separate));
         }
+    }
+    for (bool separate : {false, true}) {
+        test_cases.emplace_back(new test_prefill_gate_up(separate, false, 1024));
+        test_cases.emplace_back(new test_prefill_gate_up(separate, false, 1025));
+        test_cases.emplace_back(new test_prefill_gate_up(separate, true,  1024));
     }
     test_cases.emplace_back(new test_prefill_silu(GGML_TYPE_Q5_K, 512, 1025, 48, false, true));
     test_cases.emplace_back(new test_prefill_silu(GGML_TYPE_Q5_K, 512, 1025, 48, true, true));

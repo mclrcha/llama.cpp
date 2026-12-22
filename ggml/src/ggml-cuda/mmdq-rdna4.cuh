@@ -8,6 +8,10 @@ bool ggml_cuda_mmdq_rdna4_supported(const ggml_tensor * src0, const ggml_tensor 
 
 void ggml_cuda_mmdq_rdna4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
+// A fused producer has already populated the F16 activation in ggml_cuda_mmdq_layout(src1).
+void ggml_cuda_mmdq_rdna4_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const ggml_tensor * src1, ggml_tensor * dst, const half * x16);
+
 // Tile-major F16 scratch; partial token tiles use the original layout.
 int ggml_cuda_mmdq_layout(const ggml_tensor * src);
 

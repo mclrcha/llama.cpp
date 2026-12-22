@@ -2743,13 +2743,20 @@ static int ggml_cuda_try_q8_pair(ggml_backend_cuda_context & ctx,ggml_cgraph * g
 
 #if defined(GGML_USE_HIP)
 static int ggml_cuda_try_prefill_gate_up(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
-    static const bool enabled = [] { const char * e = getenv("GGML_HIP_MMDQ_GATE_UP"); return e && std::atoi(e) != 0; }();
+    static const int mode = [] { const char * e = getenv("GGML_HIP_MMDQ_GATE_UP"); return e ? int(std::atoi(e) != 0) : -1; }();
     static const bool cache_enabled = [] { const char * e = getenv("GGML_HIP_MMDQ_F16_CACHE"); return !e || std::atoi(e) != 0; }();
-    if (!enabled || !cache_enabled || i + 3 >= graph->n_nodes || ctx.curr_stream_no != 0 || !ctx.mmvq_cache.enabled ||
+    if (mode == 0 || !cache_enabled || i + 3 >= graph->n_nodes || ctx.curr_stream_no != 0 || !ctx.mmvq_cache.enabled ||
             !ctx.stream_context().concurrent_events.empty()) { return 0; }
     auto * a = graph->nodes[i];
     auto * b = graph->nodes[i + 1];
-    if (ggml_cuda_mm_has_scales(a) || ggml_cuda_mm_has_scales(b) || !ggml_cuda_mmdq_gate_up_supported(a, b) || a->ne[1] < 1024) { return 0; }
+    if (ggml_cuda_mm_has_scales(a) || ggml_cuda_mm_has_scales(b) || !ggml_cuda_mmdq_gate_up_supported(a, b)) { return 0; }
+    if (mode < 0) {
+        if (a->src[0]->type != GGML_TYPE_Q4_K || b->src[0]->type != GGML_TYPE_Q4_K ||
+                a->src[0]->ne[0] != 6656 || a->ne[0] != 19968 || a->ne[1] < 1023 || a->ne[1] > 1024 ||
+                ggml_cuda_mmdq_layout(a->src[1])) { return 0; }
+    } else if (a->ne[1] < 1023) {
+        return 0;
+    }
     auto * activation = graph->nodes[i + 2];
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * up = nullptr;
@@ -2778,9 +2785,6 @@ static int ggml_cuda_try_prefill_gate_up(ggml_backend_cuda_context & ctx, ggml_c
     for (const ggml_tensor * t : tensors) {
         if (!t->buffer || t->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) || !ggml_is_contiguous(t)) { return 0; }
     }
-    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
-    CUDA_CHECK(hipStreamIsCapturing(ctx.stream(), &status));
-    if (status != hipStreamCaptureStatusNone) { return 0; }
     const int output = last + 1;
     ggml_op ops[5];
     for (int j = i; j <= output; ++j) { ops[j - i] = graph->nodes[j]->op; }
@@ -2799,14 +2803,11 @@ static int ggml_cuda_try_prefill_gate_up(ggml_backend_cuda_context & ctx, ggml_c
             if (overlaps(graph->nodes[j], w)) { return 0; }
         }
     }
-    const int slot = (ctx.mmdq_cache.last + 1) % ggml_hip_mmq_cache::nslots;
-    const int layout = ggml_cuda_mmdq_layout(activation);
-    half * f16 = (half *) ctx.mmdq_cache.reserve(slot, activation, layout, ggml_nbytes(activation)/2, ctx.stream());
-    if (!f16) { return 0; }
-    ggml_cuda_mmdq_gate_up(ctx, gate, up, f16, layout);
-    for (int j = i; j <= last; ++j) { ctx.mmdq_cache.invalidate_write(graph->nodes[j]); }
-    ctx.mmdq_cache.commit();
-    ggml_cuda_mmdq_rdna4(ctx, out->src[0], activation, out);
+    // The F16 result has a single consumer. Use the same stream-local
+    // scratch as standalone MMDQ so capture never retains a growable cache slot.
+    ggml_cuda_pool_alloc<half> f16(ctx.pool(), ggml_nelements(activation));
+    ggml_cuda_mmdq_gate_up(ctx, gate, up, f16.get(), ggml_cuda_mmdq_layout(activation));
+    ggml_cuda_mmdq_rdna4_f16(ctx, out->src[0], activation, out, f16.get());
     return output - i;
 }
 
@@ -2862,9 +2863,6 @@ static int ggml_cuda_try_prefill_silu_quant(ggml_backend_cuda_context & ctx,ggml
         if (!f16_enabled || experts || !ctx.stream_context().concurrent_events.empty() ||
                 !ggml_cuda_mmdq_rdna4_supported(weight, activation, out) ||
                 ggml_nbytes(activation)/2 > ctx.mmdq_cache.max_size) { return 0; }
-        hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
-        CUDA_CHECK(hipStreamIsCapturing(ctx.stream(), &status));
-        if (status != hipStreamCaptureStatusNone) { return 0; }
     }
     ggml_op ops[3];for(int j=i;j<=last+1;++j) { ops[j-i]=graph->nodes[j]->op; }
     const int output=last+1;
@@ -2880,15 +2878,10 @@ static int ggml_cuda_try_prefill_silu_quant(ggml_backend_cuda_context & ctx,ggml
     if(overlaps(out,weight) || (!experts && !staged_f16 && (overlaps(out,gate) || overlaps(out,up)))) { return 0; }
     if(experts && overlaps(out,out->src[2])) { return 0; }
     if (!mmq) {
-        const int slot = (ctx.mmdq_cache.last + 1) % ggml_hip_mmq_cache::nslots;
-        const int layout = ggml_cuda_mmdq_layout(activation);
-        half * f16 = (half *) ctx.mmdq_cache.reserve(slot, activation, layout, ggml_nbytes(activation)/2, ctx.stream());
-        GGML_ASSERT(f16);
-        ggml_cuda_silu_f16((const float *) gate->data, (const float *) up->data, f16, ggml_nelements(activation), ctx.stream(), activation->ne[0], layout);
-        // The sole consumer runs now. The graph loop then invalidates the omitted F32 activation.
-        ctx.mmdq_cache.invalidate_write(activation);
-        ctx.mmdq_cache.commit();
-        ggml_cuda_mmdq_rdna4(ctx, weight, activation, out);
+        ggml_cuda_pool_alloc<half> f16(ctx.pool(), ggml_nelements(activation));
+        ggml_cuda_silu_f16((const float *) gate->data, (const float *) up->data, f16.get(),
+                ggml_nelements(activation), ctx.stream(), activation->ne[0], ggml_cuda_mmdq_layout(activation));
+        ggml_cuda_mmdq_rdna4_f16(ctx, weight, activation, out, f16.get());
         return output - i;
     }
     ggml_cuda_mul_mat_q(ctx,weight,activation,experts ? out->src[2] : nullptr,out,nullptr,gate,up);

@@ -3078,12 +3078,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ggml_backend_tensor_get_async(backend_res, t_ids,  logits_topk_ids.data()  + n_outputs_prev*kt, 0, n_outputs*kt*sizeof(int32_t));
                     ggml_backend_tensor_get_async(backend_res, t_vals, logits_topk_vals.data() + n_outputs_prev*kt, 0, n_outputs*kt*sizeof(float));
                     std::fill(logits_topk_valid.begin() + n_outputs_prev, logits_topk_valid.begin() + n_outputs_prev + n_outputs, 1);
-                    logits_lazy.active  = true;
-                    logits_lazy.backend = backend_res;
-                    logits_lazy.t       = t_logits;
-                    logits_lazy.row0    = n_outputs_prev;
-                    logits_lazy.n       = n_outputs;
-                    logits_lazy.fetched.assign(n_outputs, 0);
+                    // On the host the scheduler can reuse the graph storage before a
+                    // caller asks for full logits (e.g. after running a draft graph).
+                    // Save the rows immediately. Only defer device-to-host copies.
+                    if (ggml_backend_buffer_is_host(t_logits->buffer)) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                    } else {
+                        logits_lazy.active  = true;
+                        logits_lazy.backend = backend_res;
+                        logits_lazy.t       = t_logits;
+                        logits_lazy.row0    = n_outputs_prev;
+                        logits_lazy.n       = n_outputs;
+                        logits_lazy.fetched.assign(n_outputs, 0);
+                    }
                 } else {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                 }

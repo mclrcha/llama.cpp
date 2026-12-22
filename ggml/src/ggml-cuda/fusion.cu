@@ -403,7 +403,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
         return false;
     }
-    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
+    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
         return false;
     }
 
@@ -1959,7 +1959,7 @@ static int ggml_cuda_try_residual_rms(ggml_backend_cuda_context & ctx, ggml_cgra
         while (j < graph->n_nodes && ggml_cuda_is_view_or_noop(graph->nodes[j])) { ++j; }
         const auto * next = j < graph->n_nodes ? graph->nodes[j] : nullptr;
         if (next && next->op == GGML_OP_MUL_MAT && next->src[1] == mul &&
-                !ggml_cuda_should_use_mmq(next->src[0]->type, ggml_cuda_info().devices[ctx.device].cc, mul->ne[1], 0) &&
+                !ggml_cuda_should_use_mmq(next->src[0], ggml_cuda_info().devices[ctx.device].cc, mul->ne[1], 0) &&
                 ggml_cuda_mmdq_rdna4_supported(next->src[0], mul, next)) {
             hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
             CUDA_CHECK(hipStreamIsCapturing(ctx.stream(), &status));
@@ -2116,7 +2116,7 @@ static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml
             !ggml_is_contiguous(w) || !w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
             mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || !ggml_is_contiguous(src1) ||
             !ggml_is_quantized(w->type)) { return 0; }
-    const bool mmq = ggml_cuda_should_use_mmq(w->type, cc, src1->ne[1], 0);
+    const bool mmq = ggml_cuda_should_use_mmq(w, cc, src1->ne[1], 0);
     if (mmq) {
         if (!quantize_mmq_norm_gate_supported(w->type)) { return 0; }
     } else {
@@ -2772,7 +2772,7 @@ static int ggml_cuda_try_prefill_gate_up(ggml_backend_cuda_context & ctx, ggml_c
             ggml_nbytes(activation)/2 > ctx.mmdq_cache.max_size) { return 0; }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     for (const auto * mm : {gate, up, static_cast<const ggml_tensor *>(out)}) {
-        if (ggml_cuda_should_use_mmq(mm->src[0]->type, cc, mm->src[1]->ne[1], 0)) { return 0; }
+        if (ggml_cuda_should_use_mmq(mm->src[0], cc, mm->src[1]->ne[1], 0)) { return 0; }
     }
     const ggml_tensor * tensors[] = {gate, up, gate->src[0], up->src[0], gate->src[1], out->src[0], activation, out};
     for (const ggml_tensor * t : tensors) {
@@ -2847,7 +2847,7 @@ static int ggml_cuda_try_prefill_silu_quant(ggml_backend_cuda_context & ctx,ggml
     if(weight->ne[2]!=(experts ? 256 : 1) || weight->ne[3]!=1 || weight->ne[0]!=gate->ne[0] ||
             !(weight->type==GGML_TYPE_Q4_K || weight->type==GGML_TYPE_Q5_K || weight->type==GGML_TYPE_Q6_K ||
               weight->type==GGML_TYPE_Q8_0 || weight->type==GGML_TYPE_IQ4_XS)) { return 0; }
-    const bool mmq = ggml_cuda_should_use_mmq(weight->type, ggml_cuda_info().devices[ctx.device].cc,
+    const bool mmq = ggml_cuda_should_use_mmq(weight, ggml_cuda_info().devices[ctx.device].cc,
         experts ? gate->ne[2] : gate->ne[1], experts ? weight->ne[2] : 0);
     for(const ggml_tensor * t:{gate,up,static_cast<const ggml_tensor *>(activation),static_cast<const ggml_tensor *>(out)}) {
         if(t->type!=GGML_TYPE_F32 || !ggml_is_contiguous(t) || !t->buffer || t->buffer->buft!=ggml_backend_cuda_buffer_type(ctx.device)) { return 0; }

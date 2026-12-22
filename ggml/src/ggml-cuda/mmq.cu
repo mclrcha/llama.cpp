@@ -571,11 +571,12 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+bool ggml_cuda_should_use_mmq(const ggml_tensor * src0, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
 
+    const ggml_type type = src0->type;
     bool mmq_supported;
 
     switch (type) {
@@ -718,8 +719,24 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             const char * e = getenv("GGML_HIP_BLAS_MIN_BATCH");
             return e ? (int64_t) atoll(e) : (int64_t) 1024;
         }();
-        if (blas_types[type] && n_experts == 0 && ne11 >= blas_min_batch) {
-            return false;
+        if (blas_types[type] && n_experts == 0) {
+            if (ne11 >= blas_min_batch) {
+                return false;
+            }
+#if defined(GGML_USE_HIP)
+            // A 1024-token microbatch can end in a 1023-token projection. Use the
+            // 256-column MMDQ tiles for smaller dense batches when more than 75%
+            // of their columns are useful. Explicit tuning still takes precedence.
+            static const bool auto_tiles = [] {
+                const char * enabled = getenv("GGML_HIP_MMDQ");
+                return (!enabled || std::atoi(enabled) != 0) && !getenv("GGML_HIP_BLAS_MIN_BATCH") &&
+                    !getenv("GGML_HIP_MMDQ_CFG");
+            }();
+            if (auto_tiles && GGML_CUDA_CC_IS_RDNA4(cc) && ne11 >= 208 && ggml_cuda_is_muse_projection(src0) &&
+                    ggml_is_contiguous(src0) && ne11 > 192*((ne11 + 255)/256)) {
+                return false;
+            }
+#endif
         }
 
         // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:

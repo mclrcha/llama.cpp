@@ -59,7 +59,15 @@ void ggml_cuda_mul_mat_q(
 // Size of the quantized src1 buffer of a matrix multiplication without ids; src1_q8_1_pre must have this size.
 size_t ggml_cuda_mul_mat_q_src1_nbytes(const ggml_tensor * src0, const ggml_tensor * src1);
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+// Dense projections in the 6656-wide Muse decoder. Keep the vocabulary matrix
+// and differently shaped draft projections on their existing paths.
+static inline bool ggml_cuda_is_muse_projection(const ggml_tensor * w) {
+    const int64_t k = w->ne[0], m = w->ne[1];
+    return w->type == GGML_TYPE_Q4_K && w->ne[2] == 1 && w->ne[3] == 1 &&
+        ((k == 6656 && (m == 256 || m == 4096 || m == 19968)) || (m == 6656 && (k == 4096 || k == 19968)));
+}
+
+bool ggml_cuda_should_use_mmq(const ggml_tensor * src0, int cc, int64_t ne11, int64_t n_experts);
 
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
 // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).

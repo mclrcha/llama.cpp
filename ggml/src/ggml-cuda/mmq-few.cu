@@ -989,9 +989,6 @@ static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type
     return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
-// the reduction over the warps
-static constexpr int MMQ_FEW_WMMA_NBYTES_SHARED = (MMQ_FEW_NWARPS - 1)*8*WARP_SIZE*sizeof(float);
-
 #if defined(AMD_WMMA_AVAILABLE)
 
 // The A and B tiles of a lane for one WMMA, MIRRORED on RDNA3 where both half-warps hold the same data.
@@ -1257,15 +1254,14 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
 #endif // defined(AMD_WMMA_AVAILABLE)
 
 // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
-template <ggml_type type, bool half>
-__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
+template <ggml_type type, bool half, int nwarps>
+__launch_bounds__(nwarps*WARP_SIZE, 1)
 static __global__ void mul_mat_q_few_wmma(
         const char * x, const int4 * y_ptr, float * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
 #if defined(AMD_WMMA_AVAILABLE)
-    constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = WARP_SIZE;
     constexpr int unit_size = mmq_few_unit_size(type);
     static_assert(mmq_few_wmma_supported(type), "unsupported type");
@@ -1407,7 +1403,7 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
     }
 }
 
-template <ggml_type type, bool half>
+template <ggml_type type, bool half, int nwarps = MMQ_FEW_NWARPS>
 static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1415,9 +1411,10 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
     const int nunits = ne00 / QK_K;
 
     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
-    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
+    const dim3 block_dims(WARP_SIZE, nwarps, 1);
+    constexpr int nbytes_shared = (nwarps - 1)*8*WARP_SIZE*sizeof(float);
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
+    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half, nwarps>, params,
         (const char *) src0->data, src1_q, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
@@ -1428,6 +1425,19 @@ template <ggml_type type>
 static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, cudaStream_t stream) {
     if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
+#if defined(GGML_USE_HIP)
+        if constexpr (type == GGML_TYPE_Q4_K) {
+            // Muse verification on gfx1201. Split long rows over more waves to
+            // fill the GPU, keeping the large vocabulary projection at four.
+            if (src1->ne[1] == 8 && ggml_cuda_is_muse_projection(src0) &&
+                    GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+                if (src0->ne[1] == 19968) {
+                    return launch_mul_mat_q_few_wmma<type, true, 12>(src0, src1, dst, src1_q, stream);
+                }
+                return launch_mul_mat_q_few_wmma<type, true, 16>(src0, src1, dst, src1_q, stream);
+            }
+        }
+#endif
         launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
     } else {
         launch_mul_mat_q_few_wmma<type, false>(src0, src1, dst, src1_q, stream);

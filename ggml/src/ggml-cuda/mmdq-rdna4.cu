@@ -741,6 +741,14 @@ static void mmdq_rdna4_switch_cfg(const char * W, const half * X, float * dst, c
     // Tile of 64 WM x 64 WN: 2 x 4 for q4_K, 2 x 8 (half the dequantization per FLOP) for q5_K/q6_K/iq4_xs.
     // GGML_HIP_MMDQ_CFG 1: 2 x 4, 2: 2 x 8, 3: 4 x 4 for every type.
     static const int cfg_env = [] { const char * e = getenv("GGML_HIP_MMDQ_CFG"); return e ? std::atoi(e) : 0; }();
+    // Muse K/V projections have just 256 output rows. Halving the row tile doubles
+    // the number of workgroups without changing dequantization or the WMMA order.
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        if (!cfg_env && M == 256 && K == 6656 && N <= 1024) {
+            mmdq_rdna4_launch<type, 1, 4>(W, X, dst, M, N, K, nbw, ldy, layout, packed_w, stream);
+            return;
+        }
+    }
     const int cfg = cfg_env ? cfg_env : (type == GGML_TYPE_Q4_K ? 1 : 2);
     switch (cfg) {
         case 2:  mmdq_rdna4_launch<type, 2, 8>(W, X, dst, M, N, K, nbw, ldy, layout, packed_w, stream); break;

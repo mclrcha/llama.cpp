@@ -61,6 +61,43 @@ static bool test_dflash2_proposals() {
     return !common_dflash2_proposal_probs(unusable, 2, 0, 1, 1, 0, 0, q);
 }
 
+static void test_prompt_replay(llama_model * model, llama_context * ctx) {
+    common_params_sampling params;
+    params.n_prev = 47;
+    params.seed = 13;
+    common_sampler_ptr full(common_sampler_init(model, params));
+    common_sampler_ptr tail(common_sampler_init(model, params));
+    const size_t history = common_sampler_prompt_history(tail.get());
+    GGML_ASSERT(history == 47);
+    const int vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    for (size_t n : { 1, 46, 47, 48, 4097 }) {
+        common_sampler_reset(full.get());
+        common_sampler_reset(tail.get());
+        for (size_t i = 0; i < n; ++i) {
+            const llama_token id = (i*37 + 3) % vocab_size;
+            common_sampler_accept(full.get(), id, false);
+            if (n - i <= history) {
+                common_sampler_accept(tail.get(), id, false);
+            }
+        }
+        GGML_ASSERT(common_sampler_prev_str(full.get(), ctx, 128) == common_sampler_prev_str(tail.get(), ctx, 128));
+        GGML_ASSERT(common_sampler_last(full.get()) == common_sampler_last(tail.get()));
+        for (int i = 0; i < 16; ++i) {
+            const auto id = common_sampler_sample(full.get(), ctx, -1);
+            GGML_ASSERT(common_sampler_sample(tail.get(), ctx, -1) == id);
+            common_sampler_accept(full.get(), id, true);
+            common_sampler_accept(tail.get(), id, true);
+        }
+    }
+    params.penalty_repeat = 1.1f;
+    common_sampler_ptr penalized(common_sampler_init(model, params));
+    GGML_ASSERT(common_sampler_prompt_history(penalized.get()) == SIZE_MAX);
+    params.penalty_repeat = 1.0f;
+    params.dry_multiplier = 0.1f;
+    common_sampler_ptr dry(common_sampler_init(model, params));
+    GGML_ASSERT(common_sampler_prompt_history(dry.get()) == SIZE_MAX);
+}
+
 // XTC can advance the active candidates inside the sampler's backing vector.
 static bool test_snapshot_candidates(llama_model * model, llama_context * ctx) {
     common_params_sampling params;
@@ -132,6 +169,7 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
         return 1;
     }
 
+    test_prompt_replay(model_tgt, ctx_tgt);
     if (!test_dflash2_proposals() || !test_snapshot_candidates(model_tgt, ctx_tgt)) {
         return 1;
     }

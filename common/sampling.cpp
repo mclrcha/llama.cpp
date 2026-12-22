@@ -568,6 +568,40 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     gsmpl->prev.push_back(token);
 }
 
+size_t common_sampler_prompt_history(const common_sampler * gsmpl) {
+    if (!gsmpl || gsmpl->params.backend_sampling || gsmpl->params.mirostat != 0) {
+        return SIZE_MAX;
+    }
+    // Prompt tokens are not accepted by the grammar or reasoning budget.
+    // Allow only transforms whose accept callback needs no history.
+    const auto & params = gsmpl->params;
+    for (auto op : params.samplers) {
+        switch (op) {
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f) {
+                    return SIZE_MAX;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f) {
+                    return SIZE_MAX;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+            case COMMON_SAMPLER_TYPE_XTC:
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                break;
+            default:
+                return SIZE_MAX;
+        }
+    }
+    return gsmpl->prev.capacity;
+}
+
 void common_sampler_reset(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;

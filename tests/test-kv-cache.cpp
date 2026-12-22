@@ -47,6 +47,39 @@ static void test_muse_masks() {
         const auto info = kv.find_slot(batch, false);
         GGML_ASSERT(!info.empty());
         kv.apply_ubatch(info, batch);
+        if (!sliding) {
+            auto tail = batch;
+            tail.n_seq_tokens = tail.n_tokens = 8;
+            for (int start : { 0, 32, 88 }) {
+                tail.pos = batch.pos + start;
+                kv.set_input_attn_mask(compact, &tail, true);
+                const auto * first = static_cast<const int32_t *>(compact.first_query->data);
+                for (int j = 0; j < nk; ++j) {
+                    const int expected = j < n ? std::min(8, std::max(0, j - start)) : 8;
+                    GGML_ASSERT(first[j] == expected);
+                }
+                GGML_ASSERT(first[nk] == start + 1);
+            }
+            // Some cells are now only in a different sequence. A dense set of
+            // physical slots alone must never make that sequence visible.
+            kv.seq_cp(0, 1, 0, 19);
+            GGML_ASSERT(kv.seq_rm(0, 0, 19));
+            kv.set_input_attn_mask(compact, &tail, true);
+            const auto * first = static_cast<const int32_t *>(compact.first_query->data);
+            for (int j = 0; j < nk; ++j) {
+                GGML_ASSERT(first[j] == (j < 19 || j >= n ? 8 : std::max(0, j - 88)));
+            }
+            GGML_ASSERT(first[nk] == 0);
+            kv.seq_cp(1, 0, 0, 19);
+            int32_t positions[] = { 0, 13, 16, 23, 35, 44, 60, 92 };
+            tail.pos = positions;
+            kv.set_input_attn_mask(compact, &tail, true);
+            for (int j = 0; j < nk; ++j) {
+                const int expected = std::lower_bound(positions, positions + 8, j) - positions;
+                GGML_ASSERT(first[j] == expected);
+            }
+            GGML_ASSERT(first[nk] == 1);
+        }
         for (int trial = 0; trial < 4; ++trial) {
             if (trial == 1) {
                 GGML_ASSERT(kv.seq_rm(0, 17, 26));

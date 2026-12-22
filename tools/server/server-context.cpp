@@ -555,7 +555,19 @@ struct server_slot {
 
         int n_text = 0;
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        // Media placeholders occupy context, not sampling history.
+        const size_t history = common_sampler_prompt_history(smpl.get());
+        size_t first = 0;
+        if (history < prompt.tokens.size()) {
+            first = prompt.tokens.size();
+            size_t remaining = history;
+            while (first > 0 && remaining > 0) {
+                if (prompt.tokens[--first] != LLAMA_TOKEN_NULL) {
+                    --remaining;
+                }
+            }
+        }
+        for (size_t i = first; i < prompt.tokens.size(); ++i) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
@@ -564,7 +576,7 @@ struct server_slot {
             }
         }
 
-        SLT_TRC(*this, "init sampler, took %0.2f ms, tokens: text = %d, total = %d\n",
+        SLT_TRC(*this, "init sampler, took %0.2f ms, tokens: replayed = %d, total = %d\n",
                 (ggml_time_us() - t_start) / 1000.0, n_text, (int) prompt.tokens.size());
     }
 

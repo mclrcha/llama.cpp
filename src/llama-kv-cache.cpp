@@ -2138,6 +2138,24 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const bool contiguous = int64_t(pos[nq - 1]) - pos[0] == nq - 1;
         int32_t * out = static_cast<int32_t *>(first->data);
         const int nk = first->ne[0] - 1;
+        // A dense set of occupied cells, all visible to this sequence, needs
+        // no per-cell membership checks. Only future keys can have a nonzero
+        // first query. Physical cell order need not match position order.
+        if (model.arch == LLM_ARCH_MUSE_GLIMMER && contiguous && !spatial && nk >= 8*int64_t(nq)) {
+            const auto used = cells.get_used();
+            const auto & index = cells.seq_pos_get(seq_id);
+            if (used <= uint32_t(nk) && used == cells.used_max_p1() && used == index.size()) {
+                std::fill_n(out, used, 0);
+                std::fill(out + used, out + nk, nq);
+                uint32_t prefix = used;
+                for (auto it = index.upper_bound({pos[0], UINT32_MAX}); it != index.end(); ++it) {
+                    out[it->second] = std::min(uint32_t(it->first) - uint32_t(pos[0]), nq);
+                    prefix = std::min(prefix, it->second);
+                }
+                out[nk] = prefix;
+                return;
+            }
+        }
         for (int j = 0; j < nk; ++j) {
             if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
                 out[j] = nq;

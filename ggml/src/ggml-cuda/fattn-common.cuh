@@ -776,6 +776,10 @@ static int ggml_cuda_fattn_parallel_blocks(const int nsm, const int max_blocks_p
     return parallel_blocks;
 }
 
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_flash_attn_try_muse_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+#endif
+
 // parallel_blocks_fixed > 0: use that KV split instead of choosing one (non-stream-k launches only).
 template <int DV, int ncols1, int ncols2, typename T_K_stride = char, typename T_V_stride = char>
 void launch_fattn(
@@ -1008,6 +1012,18 @@ void launch_fattn(
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
         const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+
+#if defined(GGML_USE_HIP)
+        // A trailing prompt batch may also use one workgroup per tile.
+        // Decide with the occupancy of the original 8x8 kernel so a split
+        // KV reduction never changes its partition or order of additions.
+        if constexpr (DV == 128 && ncols1 == 8 && ncols2 == 8) {
+            if (!use_stream_k && !use_sparse && Q->ne[1] >= 384 && Q->ne[1] < 1024 &&
+                    GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_flash_attn_try_muse_prefill(ctx, dst)) {
+                return;
+            }
+        }
+#endif
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;

@@ -1405,16 +1405,18 @@ static void add_qwen_kv_cases(std::vector<std::unique_ptr<test_case>> & cases, b
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     add_qwen_kv_cases(test_cases, false);
     // Muse GQA 16, with complete and partial D128 attention tiles.
-    for (int64_t nq : {8, 65, 256}) {
+    for (int64_t nq : {8, 10, 12, 65, 256}) {
         for (int64_t kv : {511, 4096}) {
             test_cases.emplace_back(new test_flash_attn_ext_causal(128, 128, 2, {16, 1}, kv, nq, true, false, 0, 0,
                     GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
         }
     }
 
-    for (bool sinks : {false, true}) {
-        test_cases.emplace_back(new test_flash_attn_ext_causal(128, 128, 2, {16, 1}, 4096, 1024, true, sinks, 0, 0,
-                GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    for (int64_t nq : {383, 384, 385, 1020, 1023, 1024}) {
+        for (bool sinks : {false, true}) {
+            test_cases.emplace_back(new test_flash_attn_ext_causal(128, 128, 2, {16, 1}, 4096, nq, true, sinks, 0, 0,
+                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+        }
     }
 
     // Qwen3.x prefill shapes with a causal mask at depth: masked and unmasked KV tiles, partial token blocks.

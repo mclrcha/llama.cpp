@@ -583,6 +583,11 @@ static constexpr __host__ __device__ bool ggml_cuda_fattn_muse_tile(int dkq, int
     return dkq == 128 && dv == 128 && ncols1 == 4 && ncols2 == 16;
 }
 
+static constexpr __host__ __device__ bool ggml_cuda_fattn_rdna4_schedule(int dkq, int dv, int ncols1, int ncols2) {
+    return ggml_cuda_fattn_muse_tile(dkq, dv, ncols1, ncols2) ||
+           (dkq == 128 && dv == 128 && ncols1 == 8 && ncols2 == 8);
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
@@ -697,7 +702,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #if defined(RDNA4)
                     // Keep the LDS reads of each group of 16 keys with its WMMAs.
                     // Hoisting all four groups at once exhausts the register budget.
-                    if constexpr (ggml_cuda_fattn_muse_tile(DKQ, DV, ncols1, ncols2)) {
+                    if constexpr (ggml_cuda_fattn_rdna4_schedule(DKQ, DV, ncols1, ncols2)) {
                         if (k_KQ_0 == 0) {
                             __builtin_amdgcn_sched_barrier(0);
                         }
@@ -1026,6 +1031,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #endif // defined(TURING_MMA_AVAILABLE)
     }
 
+#if defined(RDNA4)
+    // Keep the 8x8 Stream-K softmax temporaries out of the VKQ live range.
+    // These are compiler scheduling boundaries, not workgroup barriers.
+    if constexpr (DKQ == 128 && DV == 128 && ncols1 == 8 && ncols2 == 8) {
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#endif
     // Convert KQ C tiles into B tiles for VKQ calculation:
     T_B_VKQ B[nbatch_fa/(np*2*T_B_VKQ::J)];
     static_assert(nbatch_fa % (np*2*T_B_VKQ::J) == 0, "bad loop size");
@@ -1061,6 +1073,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
 
 
+#if defined(RDNA4)
+    if constexpr (ggml_cuda_fattn_rdna4_schedule(DKQ, DV, ncols1, ncols2)) {
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#endif
     // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
 #pragma unroll
     for (int i0_start = 0; i0_start < DVp; i0_start += 2*nbatch_V2) {
@@ -1090,6 +1107,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             for (int k00 = 0; k00 < nbatch_fa/2; k00 += np*T_A_VKQ::J) {
                 const int k0 = k00 + (threadIdx.y % np)*T_A_VKQ::J;
 
+#if defined(RDNA4)
+                // Consume each group of values before fetching the next one.
+                if constexpr (ggml_cuda_fattn_rdna4_schedule(DKQ, DV, ncols1, ncols2)) {
+                    if (k00 == 0) {
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
+#endif
                 T_A_VKQ A; // Transposed in SRAM but not in registers, gets transposed on load.
                 load_ldmatrix_trans_swizzled<stride_tile_V>(A, tile_V, tile_V_offset_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
                 if constexpr (T_B_KQ::I == 8) {

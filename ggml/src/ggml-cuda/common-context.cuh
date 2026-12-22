@@ -183,7 +183,7 @@ struct ggml_cuda_stream_context;
 // (e.g. MoE shared expert and routed experts) while a smaller intermediate is quantized in between.
 struct ggml_hip_mmvq_cache {
     // The same activation can feed both MMVQ and WMMA. Their packed Q8_1 bytes are incompatible.
-    enum class layout : uint8_t { mmvq, wmma_ds4_8 };
+    enum class layout : uint8_t { mmvq, wmma_ds4 };
     static constexpr size_t capacity  = 1 << 20; // per slot
     static constexpr int    nslots    = 2;
     static constexpr int    ncounters = 4096;    // zero-initialized, reset by their users

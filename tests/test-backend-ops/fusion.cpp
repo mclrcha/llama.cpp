@@ -4702,7 +4702,8 @@ struct test_mul_mat_reuse : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // At least eight K blocks are required for RDNA WMMA.
-        const int64_t k = n == 8 ? 2048 : 512;
+        const bool wmma = type == GGML_TYPE_Q4_K && n >= 8 && n <= 16;
+        const int64_t k = wmma ? 2048 : 512;
         auto * storage = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, strided ? 2*k : k, n);
         ggml_set_name(storage, "activation_storage");
         auto * x = ggml_view_2d(ctx, storage, k, n, storage->nb[1], 0);
@@ -4718,7 +4719,7 @@ struct test_mul_mat_reuse : public test_case {
         auto * second = ggml_mul_mat(ctx, b, x);
         ggml_set_name(second, "second_matvec");
         auto * sum = ggml_add(ctx, left, second);
-        if (n == 8) {
+        if (wmma) {
             // Return to WMMA after an MMVQ consumer of the same input. A write to x must invalidate both layouts.
             auto * c = ggml_new_tensor_2d(ctx, type, k, k);
             return ggml_add(ctx, sum, ggml_mul_mat(ctx, c, x));
@@ -4728,9 +4729,11 @@ struct test_mul_mat_reuse : public test_case {
 };
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
-    for (bool strided : {false, true}) {
-        for (bool overwrite : {false, true}) {
-            test_cases.emplace_back(new test_mul_mat_reuse(GGML_TYPE_Q4_K, 8, strided, overwrite));
+    for (int64_t n : {8, 9, 10, 12, 16}) {
+        for (bool strided : {false, true}) {
+            for (bool overwrite : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_reuse(GGML_TYPE_Q4_K, n, strided, overwrite));
+            }
         }
     }
 

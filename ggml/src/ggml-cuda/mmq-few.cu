@@ -1126,7 +1126,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
     const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
     // On RDNA4 each lane consumes either the low or the high two words
     // of each 16-byte group. Select them before unpacking both nibbles.
-    constexpr bool select_pair = type == GGML_TYPE_Q4_K && half && MMQ_FEW_WMMA_NE == 2;
+    constexpr bool select_pair = type == GGML_TYPE_Q4_K && MMQ_FEW_WMMA_NE == 2;
     constexpr int words = select_pair ? 4 : 8;
     const int first = select_pair ? 0 : i0;
 #pragma unroll
@@ -1267,6 +1267,11 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
 
 #endif // defined(AMD_WMMA_AVAILABLE)
 
+// The host allocation and the device offsets must use the same LDS stride.
+static constexpr __host__ __device__ int mmq_few_wmma_sum_lanes(bool half_tile, int nwarps) {
+    return half_tile && nwarps > MMQ_FEW_NWARPS ? 16 : WARP_SIZE;
+}
+
 // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
 template <ggml_type type, bool half, int nwarps>
 __launch_bounds__(nwarps*WARP_SIZE, 1)
@@ -1297,13 +1302,13 @@ static __global__ void mul_mat_q_few_wmma(
         mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
     }
 
-    // The multi-wave Q4_K specialization only runs on RDNA4 with 8 columns.
-    // Lanes 16..31 own the unused columns. Pack four partial sums per LDS
-    // transaction, preserving the original order of additions for each output.
-    constexpr bool compact = nwarps > MMQ_FEW_NWARPS;
-    static_assert(!compact || (half && type == GGML_TYPE_Q4_K), "expected half-tile Q4_K");
-    constexpr int lanes = compact ? 16 : WARP_SIZE;
-    constexpr int width = compact ? 4 : 1;
+    // On RDNA4 the second half of a wave owns columns 8..15. Only a
+    // half tile may skip those lanes. Keep the same wave reduction order
+    // for both widths and pack four partial sums per LDS transaction.
+    constexpr bool multi_wave = nwarps > MMQ_FEW_NWARPS;
+    static_assert(!multi_wave || type == GGML_TYPE_Q4_K, "expected Q4_K");
+    constexpr int lanes = mmq_few_wmma_sum_lanes(half, nwarps);
+    constexpr int width = multi_wave ? 4 : 1;
     float * buf_sum = buf_sum_mmq_few_wmma;
     if (threadIdx.y > 0 && threadIdx.x < lanes) {
 #pragma unroll
@@ -1438,7 +1443,7 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
 
     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
     const dim3 block_dims(WARP_SIZE, nwarps, 1);
-    constexpr int lanes = nwarps > MMQ_FEW_NWARPS ? 16 : WARP_SIZE;
+    constexpr int lanes = mmq_few_wmma_sum_lanes(half, nwarps);
     constexpr int nbytes_shared = (nwarps - 1)*8*lanes*sizeof(float);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
     ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half, nwarps>, params,
@@ -1451,20 +1456,27 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
 template <ggml_type type>
 static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, cudaStream_t stream) {
-    if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
 #if defined(GGML_USE_HIP)
-        if constexpr (type == GGML_TYPE_Q4_K) {
-            // Muse verification on gfx1201. Split long rows over more waves to
-            // fill the GPU, keeping the large vocabulary projection at four.
-            if (src1->ne[1] == 8 && ggml_cuda_is_muse_projection(src0) &&
-                    GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-                if (src0->ne[1] == 19968) {
+    if constexpr (type == GGML_TYPE_Q4_K) {
+        // Keep the eight-position Muse partition for longer verification
+        // batches too. The large vocabulary projection stays at four waves.
+        if (src1->ne[1] >= 8 && ggml_cuda_is_muse_projection(src0) &&
+                GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+            const bool half_tile = src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2;
+            if (src0->ne[1] == 19968) {
+                if (half_tile) {
                     return launch_mul_mat_q_few_wmma<type, true, 12>(src0, src1, dst, src1_q, stream);
                 }
+                return launch_mul_mat_q_few_wmma<type, false, 12>(src0, src1, dst, src1_q, stream);
+            }
+            if (half_tile) {
                 return launch_mul_mat_q_few_wmma<type, true, 16>(src0, src1, dst, src1_q, stream);
             }
+            return launch_mul_mat_q_few_wmma<type, false, 16>(src0, src1, dst, src1_q, stream);
         }
+    }
 #endif
+    if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
         launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
     } else {
         launch_mul_mat_q_few_wmma<type, false>(src0, src1, dst, src1_q, stream);
@@ -1520,13 +1532,14 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     int4 * src1_q = nullptr;
     bool reuse = false;
 #if defined(GGML_USE_HIP)
-    // Consecutive projections in an eight-token verification step share their input.
-    // Only cache a single group of eight rows: the WMMA packing depends on the group boundary.
+    // Cache one WMMA tile. same_data checks both row length and row count,
+    // so a shorter verification step cannot reuse a differently padded tile.
     auto & cache = ctx.mmvq_cache;
-    if (cache.enabled && ctx.curr_stream_no == 0 && ne11 == 8 && ne12 == 1 && ne13 == 1 &&
+    const bool cache_tile = ne11 == 8 || (ne11 > 8 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
+    if (cache.enabled && ctx.curr_stream_no == 0 && cache_tile && ne12 == 1 && ne13 == 1 &&
             src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
             count <= cache.capacity/sizeof(int4)) {
-        src1_q = reinterpret_cast<int4 *>(cache.acquire(src1, reuse, ggml_hip_mmvq_cache::layout::wmma_ds4_8));
+        src1_q = reinterpret_cast<int4 *>(cache.acquire(src1, reuse, ggml_hip_mmvq_cache::layout::wmma_ds4));
     }
 #endif
     if (!src1_q) {

@@ -108,8 +108,23 @@ common_chat_params muse_dialect::init(
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
-                                        p.tool_arg_close(p.literal("</atem:parameter>")));
+            auto arg_close = p.tool_arg_close(p.literal("</atem:parameter>"));
+            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close);
+            auto parse_string = [&](const common_chat_schema & schema) {
+                if (schema.kind() == common_chat_schema::KIND_STRING) {
+                    const auto prefix = common_schema_literal_prefix(schema.as<common_chat_schema_string>());
+                    // Muse writes URLs directly inside ATEM tags. Keep the closing
+                    // delimiter outside the captured value, including in the grammar.
+                    if (prefix && prefix->text.find("://") != std::string::npos && prefix->text.find('<') == std::string::npos) {
+                        auto value = p.literal(prefix->text);
+                        if (prefix->max_tail != 0) {
+                            value = value + p.chars("[^<]", prefix->min_tail, prefix->max_tail);
+                        }
+                        return p.tool_arg_string_value(value) + arg_close;
+                    }
+                }
+                return string_value;
+            };
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -120,11 +135,11 @@ common_chat_params muse_dialect::init(
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
                     auto value_parser = p.eps();
                     if (prop.schema->may_be_string()) {
-                        value_parser = string_value;
+                        value_parser = parse_string(*prop.schema);
                     } else {
                         value_parser = p.tool_arg_json_value(
                                 p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
-                            + p.tool_arg_close(p.literal("</atem:parameter>"));
+                            + arg_close;
                     }
 
                     arg_rules.push_back(p.tool_arg(

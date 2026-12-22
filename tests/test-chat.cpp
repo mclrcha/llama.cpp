@@ -8005,6 +8005,37 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         auto tst = peg_tester("models/templates/muse-glimmer-1.5.jinja", detailed_debug);
         tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
 
+        // ATEM string parameters are raw text, even when the schema is JSON.
+        const common_chat_tool link_tool {
+            "link", "Save a link",
+            R"({"type":"object","properties":{"url":{"type":"string","pattern":"^https:\\/\\/","minLength":9,"maxLength":11}},"required":["url"]})"
+        };
+        auto link_call = [](const std::string & url) {
+            return " to=link<|message|><atem:function_calls><atem:invoke name=\"link\">"
+                   "<atem:parameter name=\"url\">" + url + "</atem:parameter></atem:invoke></atem:function_calls>";
+        };
+        tst.test(link_call("https://abc"))
+            .tools({ link_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect_tool_calls({ { "link", R"({"url":"https://abc"})", {} } })
+            .expect_grammar()
+            .run();
+
+        auto tmpls = read_templates("models/templates/muse-glimmer-1.5.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.tools = { link_tool };
+        inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        auto accepts_url = [&](const std::string & url) {
+            auto grammar = build_grammar(params.grammar);
+            return match_string(params.generation_prompt + link_call(url), grammar.get());
+        };
+        assert_equals(true,  accepts_url("https://a"));
+        assert_equals(false, accepts_url("http://aa"));
+        assert_equals(false, accepts_url("https://"));
+        assert_equals(false, accepts_url("https://abcd"));
+
         const std::string call_markup =
             "<atem:function_calls>\n"
             "<atem:invoke name=\"special_function\">\n"

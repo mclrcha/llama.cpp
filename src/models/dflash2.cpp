@@ -10,7 +10,13 @@ void llama_model_dflash::load_tensors_dflash2() {
             hparams.dflash_conv_kernel_size <= 0 || hparams.dflash_conv_group_size <= 0) {
         throw std::runtime_error("DFlash2 model is missing conv/selector metadata");
     }
-    if (n_embd < hparams.dflash_selector_top_k * (hparams.dflash_selector_top_k + 1)) {
+    // A row holds k candidate IDs and k*k transition scores. Widen
+    // before adding one, including for UINT32_MAX in malformed metadata.
+    const uint64_t top_k = hparams.dflash_selector_top_k;
+    if (top_k > uint64_t(n_vocab)) {
+        throw std::runtime_error("DFlash2 selector top-k exceeds the vocabulary size");
+    }
+    if (uint64_t(n_embd) < top_k * (top_k + 1)) {
         throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
     }
 
@@ -154,15 +160,19 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
     ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
 
-    // a position's score reads only the candidate sets at pos-1 and pos, so a run
-    // of positions has no internal dependency and scores in one batched matmul
+    // A single sequence already has tightly packed rows. With multiple
+    // sequences retain the copy that removes the gap between their slices.
+    auto slice = [&](ggml_tensor * src, int64_t first, int64_t count) {
+        ggml_tensor * view = ggml_view_3d(ctx0, src, src->ne[0], count, n_blocks,
+                src->nb[1], src->nb[2], first * src->nb[1]);
+        return ggml_is_contiguous(view) ? view : ggml_cont(ctx0, view);
+    };
+
+    // Each score only depends on the preceding and current candidates.
     auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
-        ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
-                    cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
-        ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
-                    unary_blk->nb[1], unary_blk->nb[2], beg_pos * unary_blk->nb[1]));
-        ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
-                    gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
+        ggml_tensor * cand_run  = slice(cand_blk,  beg_pos, n_pos);
+        ggml_tensor * unary_run = slice(unary_blk, beg_pos, n_pos);
+        ggml_tensor * gate_run  = slice(gate_blk,  beg_pos, n_pos);
 
         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
 
@@ -186,14 +196,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
             score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
         }
 
-        ggml_tensor * row = ggml_concat(ctx0,
+        return ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
                 ggml_reshape_3d(ctx0, score, top_k * top_k, n_pos, n_blocks), 0);
-        return ggml_pad(ctx0, row, n_embd - row_used, 0, 0, 0);
     };
 
     ggml_tensor * packed = ggml_fill(ctx0,
-            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
+            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, row_used, 1, n_blocks), 0.0f);
 
     if (block_size > 1) {
         // Position 1 alone: its predecessor is the anchor token, one id per
@@ -204,13 +213,16 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     }
     if (block_size > 2) {
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
-                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                slice(cand_blk, 1, block_size - 2),
                 top_k * (block_size - 2) * n_blocks);
         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
     }
 
-    packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+    // Concatenate compact rows and pad just once for the public nextn stride.
+    packed = ggml_reshape_2d(ctx0, packed, row_used, block_size * n_blocks);
+    if (row_used < n_embd) {
+        packed = ggml_pad(ctx0, packed, n_embd - row_used, 0, 0, 0);
+    }
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);

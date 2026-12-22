@@ -1139,7 +1139,10 @@ protected:
         batch        = common_batch(ctx_dft);
         batch_inject = common_batch(ctx_dft);
 
-        smpls.resize(n_seq);
+        // DFlash2 walks a selector lattice, so it needs no logits sampler.
+        if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            smpls.resize(n_seq);
+        }
         for (auto & s : smpls) {
             common_params_sampling sparams;
             sparams.no_perf  = false;
@@ -1721,6 +1724,10 @@ public:
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
 
+    // Sequences are walked serially after one batched decode.
+    std::vector<float>   probs;
+    std::vector<int32_t> sorted_idx;
+
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
@@ -1729,6 +1736,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+        probs.resize(selector_top_k);
+        sorted_idx.resize(selector_top_k);
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
@@ -1755,10 +1764,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         batch.clear();
 
-        // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        // Only active sequences are packed, in order, at one fixed stride.
+        const int32_t n_block_tokens = params.n_max + 1;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1766,14 +1773,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
-            common_sampler_reset(smpls[seq_id].get());
-
             const int32_t n = (int32_t) dp.pos0;
-
-            const int32_t n_draft = params.n_max;
-            const int32_t n_block_tokens = n_draft + 1;
-            i_block_beg[seq_id] = batch.size();
-            n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
@@ -1790,22 +1790,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_block_beg[seq_id] < 0) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
                 continue;
             }
-            auto & dp = dparams[seq_id];
 
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
-
+            const float * block = lattice;
+            lattice += size_t(n_block_tokens) * n_embd_dec;
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
-
-            // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
-            const bool sample = params.probabilistic && dp.result_q;
 
             // Proposal probabilities also go to the rejection sampler. The target keeps its own temperature.
             static const float draft_temp_scale = [] {
@@ -1821,7 +1817,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
                 return scale;
             }();
-            const float temp = sample ? dp.temp * draft_temp_scale : 1.0f;
+            const float scaled_temp = dp.temp * draft_temp_scale;
+            const bool sample = params.probabilistic && dp.result_q && scaled_temp > 0.0f && std::isfinite(scaled_temp);
+            const float temp = sample ? scaled_temp : 1.0f;
 
             if (sample && dflash2_seed[seq_id] != dp.seed) {
                 dflash2_seed[seq_id] = dp.seed;
@@ -1829,12 +1827,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
 
-            std::vector<float>   probs;
-            std::vector<int32_t> sorted_idx;
-
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                const float * row = block + size_t(i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
@@ -1842,22 +1837,22 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         std::max_element(scores, scores + top_k));
                 if (params.p_min > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
-                    probs.resize(top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (!std::isfinite(sum) || sum <= 0.0f || 1.0f / sum < params.p_min) {
                         break;
                     }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
+                    if (sample) {
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] /= sum;
+                        }
                     }
                 }
                 if (sample) {
                     // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
-                    sorted_idx.resize(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
                         sorted_idx[k] = k;
                     }

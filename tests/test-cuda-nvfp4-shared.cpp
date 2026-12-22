@@ -8,11 +8,17 @@
 #include <random>
 #include <vector>
 
+// Optional binary output for comparison against a separate CUDA build.
+static FILE * dump = nullptr;
+
 // Compare a graph of adjacent projections with separate submissions of the
 // very same nodes. Different widths and scales catch stale per-weight values.
-static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4 = false) {
-    constexpr int k = 2560;
-    constexpr int rows[] = { 512, 128, 256, 384 };
+static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4 = false,
+                  int k = 2560, const int * rows = nullptr) {
+    constexpr int defaults[] = { 512, 128, 256, 384 };
+    if (!rows) {
+        rows = defaults;
+    }
     auto * ctx = ggml_init({ 4*1024*1024, nullptr, true });
     GGML_ASSERT(ctx);
     auto * graph = ggml_new_graph_custom(ctx, 64, false);
@@ -81,13 +87,21 @@ static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4
         }
         GGML_ASSERT(nonzero);
         GGML_ASSERT(std::memcmp(reference[j].data(), result.data(), ggml_nbytes(out)) == 0);
+        if (dump) {
+            GGML_ASSERT(std::fwrite(result.data(), sizeof(float), result.size(), dump) == result.size());
+        }
     }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
-    std::printf("ok cols=%d projections=%d mixed=%d fp4=%d\n", n, count, mixed, fp4);
+    std::printf("ok k=%d cols=%d projections=%d mixed=%d fp4=%d\n", k, n, count, mixed, fp4);
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 1) {
+        GGML_ASSERT(argc == 3 && std::strcmp(argv[1], "--dump") == 0);
+        dump = std::fopen(argv[2], "wb");
+        GGML_ASSERT(dump);
+    }
     ggml_backend_load_all();
     auto * backend = ggml_backend_init_by_name("CUDA0", nullptr);
     GGML_ASSERT(backend);
@@ -98,6 +112,27 @@ int main() {
         check(backend, n, 4, true);
         check(backend, n, 4, false, true);
         check(backend, n, 4, true, true);
+    }
+    // Partially filled row tiles and the actual Muse Q/K/V/gate widths.
+    constexpr int edge[] = { 257, 47, 31, 129 };
+    constexpr int muse[] = { 4096, 256, 256, 4096 };
+    for (int n : { 6, 7, 8, 9, 16, 24 }) {
+        for (int count : { 2, 3, 4 }) {
+            check(backend, n, count, false, false, 2560, edge);
+        }
+    }
+    check(backend, 8, 4, false, false, 6656, muse);
+    constexpr int ffn[] = { 19968, 19968 };
+    check(backend, 8, 2, false, false, 6656, ffn);
+    // Both sides of the prefill dispatch boundaries, plus the FFN down projection.
+    constexpr int prefill[] = { 256, 128 };
+    for (int k : { 5888, 6144, 6656, 19968 }) {
+        for (int n : { 127, 128, 1024 }) {
+            check(backend, n, 2, false, true, k, prefill);
+        }
+    }
+    if (dump) {
+        GGML_ASSERT(std::fclose(dump) == 0);
     }
     ggml_backend_free(backend);
 }

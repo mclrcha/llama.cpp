@@ -344,7 +344,7 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, bool scatter, bool use_aligned_float8>
+template <typename src_t, bool scatter, bool use_aligned_float8, int threads = CUDA_QUANTIZE_BLOCK_SIZE_MMQ>
 static __global__ void quantize_mmq_nvfp4(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -383,7 +383,8 @@ static __global__ void quantize_mmq_nvfp4(
 
     amax = warp_reduce_max<WARP_SIZE>(amax);
 
-    __shared__ float warp_amax[CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE];
+    static_assert(threads % WARP_SIZE == 0 && threads <= WARP_SIZE*WARP_SIZE, "invalid max reduction");
+    __shared__ float warp_amax[threads / WARP_SIZE];
     const int lane = threadIdx.x % WARP_SIZE;
     const int warp = threadIdx.x / WARP_SIZE;
 
@@ -393,7 +394,7 @@ static __global__ void quantize_mmq_nvfp4(
     __syncthreads();
 
     if (warp == 0) {
-        amax = threadIdx.x < int(CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE) ? warp_amax[lane] : 0.0f;
+        amax = threadIdx.x < int(threads / WARP_SIZE) ? warp_amax[lane] : 0.0f;
         amax = warp_reduce_max<WARP_SIZE>(amax);
         if (lane == 0) {
             warp_amax[0] = amax / (6.0f * 448.0f);
@@ -1445,7 +1446,13 @@ static void quantize_mmq_fp4_cuda(
         GGML_ASSERT(ne00 % QK_NVFP4 == 0);
         const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
         const dim3 num_blocks(ne1, ne2 * ne3, 1);
-        if (use_aligned_float8) {
+        // Wide dense rows use more warps for the per-row maximum and the
+        // independent 16-value conversions. No floating-point sums change.
+        if (use_aligned_float8 && !ids && ne00 >= 6144 && ne1 >= 128 && ne2 == 1 && ne3 == 1 && std::is_same_v<src_t, float>) {
+            constexpr int threads = 256;
+            quantize_mmq_nvfp4<src_t, false, true, threads><<<num_blocks, threads, 0, stream>>>(
+                x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+        } else if (use_aligned_float8) {
             quantize_mmq_nvfp4<src_t, false, true><<<num_blocks, block_size, 0, stream>>>(
                 x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
         } else {

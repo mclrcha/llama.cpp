@@ -2068,8 +2068,8 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
-// Only the common input is shared. Each projection keeps its scale and kernel,
-// and writes its own output in graph order, on the same stream.
+// Share the quantized input. Independent small projections may also share
+// a launch, with a separate weight scale and destination for each.
 static int ggml_cuda_try_mmq_shared(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int available) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_tensor * y = nodes[0]->src[1];
@@ -2087,7 +2087,7 @@ static int ggml_cuda_try_mmq_shared(ggml_backend_cuda_context & ctx, ggml_tensor
     }
 
     int count = 0;
-    for (; count < available && count < 4; ++count) {
+    for (; count < available && count < GGML_CUDA_MMQ_MAX_SHARED; ++count) {
         const ggml_tensor * out = nodes[count];
         if (out->op != GGML_OP_MUL_MAT || out->src[1] != y || !(out->flags & GGML_TENSOR_FLAG_COMPUTE) ||
                 out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || ggml_prec_get_src(out, 1) != prec ||

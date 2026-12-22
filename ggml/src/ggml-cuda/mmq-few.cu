@@ -7,6 +7,7 @@
 #include "mmq-shared.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
+#include "fusion.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
@@ -734,9 +735,8 @@ static __device__ __forceinline__ void mmq_few_write_back(
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
 template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
-__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
-static __global__ void mul_mat_q_few(
-        const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
+static __device__ __forceinline__ void mul_mat_q_few_tile(
+        const int tile_x, const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
@@ -768,7 +768,7 @@ static __global__ void mul_mat_q_few(
     char * ring = data_mmq_few + threadIdx.y*nstages*nbytes_stage;
 
     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
-    const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
+    const int  row0_blk = tile_x*(ksplit ? nrows : nwarps*nrows);
     const int  row0     = ksplit ? row0_blk : row0_blk + threadIdx.y*nrows;
     const int  iu_begin = ksplit ? nunits_stage*threadIdx.y : 0;
     const int  iu_step  = ksplit ? nunits_stage*nwarps : nunits_stage;
@@ -971,11 +971,25 @@ static __global__ void mul_mat_q_few(
             __trap(); // the host code allows F32 and BF16 results only
     }
 #else
-    GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
+    GGML_UNUSED_VARS(tile_x, x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs, type_dst);
     NO_DEVICE_CODE;
 #endif // defined(CP_ASYNC_AVAILABLE)
+}
+
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
+__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_q_few(
+        const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
+        const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
+        const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
+        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
+        const ggml_type type_dst) {
+    mul_mat_q_few_tile<type, ncg, nmt, has_ids, fp4>(
+        blockIdx.x, x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_dst,
+        x_is_constant, pairs, type_dst);
 }
 
 // RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
@@ -1762,6 +1776,71 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+// One CTA still computes one 16-row tile. Sharing the grid avoids separate
+// launches with just a handful of CTAs for small K/V projections.
+struct mmq_few_projection {
+    const char * x;
+    const float * scale;
+    float * dst;
+    int rows;
+    int first_tile;
+    bool constant;
+};
+
+struct mmq_few_projections {
+    mmq_few_projection entries[GGML_CUDA_MMQ_MAX_SHARED];
+};
+
+__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_q_few_projections(const mmq_few_projections group, const int4 * q,
+        const int nunits, const int ncols, const int64_t row_stride) {
+    mmq_few_projection p = group.entries[0];
+#pragma unroll
+    for (int j = 1; j < GGML_CUDA_MMQ_MAX_SHARED; ++j) {
+        if (int(blockIdx.x) >= group.entries[j].first_tile) {
+            p = group.entries[j];
+        }
+    }
+    mul_mat_q_few_tile<GGML_TYPE_NVFP4, 1, 1, false, false>(
+        int(blockIdx.x) - p.first_tile, p.x, q, nullptr, p.scale, p.dst, nunits, p.rows, ncols, row_stride, p.rows,
+        1, 0, 0, 1, 0, 0, p.constant, nullptr, GGML_TYPE_F32);
+}
+
+static bool launch_mmq_few_projections(ggml_tensor * const * nodes, int count, const int4 * q, cudaStream_t stream) {
+    const ggml_tensor * y = nodes[0]->src[1];
+    const int64_t stride = nodes[0]->src[0]->nb[1];
+    mmq_few_projections group = {};
+    int tiles = 0;
+    for (int j = 0; j < GGML_CUDA_MMQ_MAX_SHARED; ++j) {
+        if (j >= count) {
+            group.entries[j].first_tile = INT_MAX;
+            continue;
+        }
+        const auto * out = nodes[j];
+        const auto * x = out->src[0];
+        const auto * scale = ggml_get_src_scale(out, 0);
+        if (x->nb[1] != size_t(stride) || x->ne[1] > INT_MAX || !scale) {
+            return false;
+        }
+        // A joint launch may write any tile first. Keep sequential launches
+        // for overlapping outputs or when another projection reads a result.
+        for (int i = 0; i < count; ++i) {
+            if ((i < j && ggml_cuda_tensors_overlap(nodes[i], out)) ||
+                    ggml_cuda_tensors_overlap(nodes[i], x) || ggml_cuda_tensors_overlap(nodes[i], scale)) {
+                return false;
+            }
+        }
+        group.entries[j] = { (const char *) x->data, (const float *) scale->data, (float *) out->data,
+                             int(x->ne[1]), tiles, mmq_few_is_constant(x) };
+        tiles += (x->ne[1] + MMQ_FEW_NROWS - 1)/MMQ_FEW_NROWS;
+    }
+    const int smem = mmq_few_nbytes_shared(GGML_TYPE_NVFP4, 1, 1, false);
+    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q_few_projections, smem);
+    const ggml_cuda_kernel_launch_params params(dim3(tiles), dim3(WARP_SIZE, MMQ_FEW_NWARPS), smem, stream);
+    ggml_cuda_kernel_launch(mul_mat_q_few_projections, params, group, q, int(y->ne[0]/QK_K), int(y->ne[1]), stride);
+    return true;
+}
+
 // The Q8_1 layout for dense NVFP4 depends only on the common input. Keep the
 // quantized buffer alive for these consecutive launches on the current stream.
 bool ggml_cuda_try_mmq_few_shared(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int count) {
@@ -1776,6 +1855,10 @@ bool ggml_cuda_try_mmq_few_shared(ggml_backend_cuda_context & ctx, ggml_tensor *
     ggml_cuda_pool_alloc<int4> q(ctx.pool(), y->ne[0]/QK_K*ncg*MMQ_FEW_Q8_1_INT4);
     quantize_mmq_few_q8_1_cuda(y->data, y->type, q.get(), mmq_few_ds_layout(GGML_TYPE_NVFP4), true,
         y->ne[0], y->nb[1]/y->nb[0], y->nb[2]/y->nb[0], y->nb[3]/y->nb[0], y->ne[1], 1, 1, stream);
+    if (ncg == 1 && count >= 3 && count <= GGML_CUDA_MMQ_MAX_SHARED &&
+            launch_mmq_few_projections(nodes, count, q.get(), stream)) {
+        return true;
+    }
     for (int j = 0; j < count; ++j) {
         ggml_tensor * out = nodes[j];
         const ggml_tensor * scale = ggml_get_src_scale(out, 0);

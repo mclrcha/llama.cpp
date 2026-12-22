@@ -388,6 +388,7 @@ unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 if (GGML_CUDA)
     llama_build(test-cuda-nvfp4-shared.cpp LINK ggml)
+    llama_build(test-cuda-rms-norm.cpp LINK ggml)
 endif()
 
 # MoE cache internal ops and compute buffer borrowing

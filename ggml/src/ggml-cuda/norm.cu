@@ -622,6 +622,10 @@ static bool rms_norm_f32_dispatch(
             } else {
                 RMS_NORM_LAUNCH(1024, 1, true);
             }
+        } else if (n4 <= 2048 && std::is_same_v<T, float>) {
+            // Same 1024-thread reduction tree as the four-vector kernel, but
+            // the last two vector loads/stores would always be out of range.
+            RMS_NORM_LAUNCH(1024, 2, true);
         } else if (n4 <= 4096) {
             RMS_NORM_LAUNCH(1024, 4, true);
         } else {

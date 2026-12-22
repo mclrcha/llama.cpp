@@ -1386,6 +1386,67 @@ static void test_json_schema() {
         }
     );
 
+    for (const auto * schema : {
+            R"({"type":"string","pattern":"^https://"})",
+            R"({"type":"string","pattern":"^https:\/\/"})",
+            R"({"type":"string","pattern":"^https:\\/\\/"})",
+    }) {
+        test_schema(
+            "HTTPS prefix",
+            schema,
+            {
+                R"("https://")", // no minimum length or host constraint
+                R"("https://example.org/a?q=1#anchor")",
+                R"("https://example.org/ação")",
+                R"("https://example.org/\"quoted\"")",
+            },
+            {
+                R"("")",
+                R"("http://example.org")",
+                R"("HTTPS://example.org")",
+                R"("https:/example.org")",
+                R"("see https://example.org")",
+                R"("https://example.org/"quoted"")",
+                R"("https://example.org/\q")",
+            }
+        );
+    }
+
+    test_schema(
+        "HTTPS prefix with length bounds in an object",
+        R"({"type":"object","properties":{"url":{"type":"string","pattern":"^https:\\/\\/","minLength":9,"maxLength":11}},"required":["url"],"additionalProperties":false})",
+        { R"({"url":"https://a"})", R"({"url":"https://abc"})" },
+        { R"({"url":"https://"})", R"({"url":"https://abcd"})", R"({"url":"http://aa"})" }
+    );
+
+    test_schema(
+        "literal domain prefix",
+        R"({"type":"string","pattern":"^https://example\\.org/"})",
+        { R"("https://example.org/dir")" },
+        { R"("https://exampleXorg/dir")", R"("https://example.org.evil/dir")" }
+    );
+
+    test_schema(
+        "literal prefix consumes the entire character budget",
+        R"({"type":"string","pattern":"^é","maxLength":1})",
+        { R"("é")" },
+        { R"("e")", R"("éa")" }
+    );
+
+    test_schema(
+        "quotes and backslashes in a literal prefix",
+        R"({"type":"string","pattern":"^a\"b\\\\c"})",
+        { R"("a\"b\\c")", R"("a\"b\\cd")" },
+        { R"("a"b\\c")", R"("a\"bc")" }
+    );
+
+    test_schema(
+        "end-anchored escaped slashes",
+        R"({"type":"string","pattern":"^https:\\/\\/a$"})",
+        { R"("https://a")" },
+        { R"("https://ab")", R"("http://a")" }
+    );
+
     test_schema(
         "pattern with escapes",
         // Schema

@@ -1507,6 +1507,37 @@ static void test_all(const std::string & title, std::function<void(const TestCas
 
     test({
         SUCCESS,
+        "literal prefix with escaped URL separators",
+        R"({"type":"string","pattern":"^https:\\/\\/"})",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "\"https://" char* "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        FAILURE,
+        "literal prefix longer than maximum string length",
+        R"({"type":"string","pattern":"^https://","maxLength":7})",
+        ""
+    });
+
+    // A top-level alternative cannot be turned into a required literal prefix.
+    test({
+        SUCCESS,
+        "non-literal prefix keeps the unsupported pattern fallback",
+        R"({"type":"string","pattern":"^https://|^ftp://"})",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= string
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
         "unanchored regexp",
         R"""({
             "type": "string",

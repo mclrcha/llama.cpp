@@ -282,7 +282,7 @@ static std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
 };
 
 static std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?', '^', '$'};
-static std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
+static std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?', '/'};
 
 static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
     std::smatch match;
@@ -355,6 +355,43 @@ static size_t gbnf_escape_length(const std::string & pattern, size_t pos) {
     return 2 + n_hex;
 }
 
+std::optional<common_schema_prefix> common_schema_literal_prefix(const common_chat_schema_string & schema) {
+    const auto & pattern = schema.pattern;
+    if (pattern.size() < 2 || pattern.front() != '^' || pattern.back() == '$') {
+        return std::nullopt;
+    }
+
+    common_schema_prefix prefix;
+    for (size_t i = 1; i < pattern.size(); ++i) {
+        char c = pattern[i];
+        if (c == '\\') {
+            if (++i == pattern.size()) {
+                return std::nullopt;
+            }
+            c = pattern[i];
+            if (!ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.count(c) && c != '\\' && c != '"' && c != '-') {
+                return std::nullopt;
+            }
+        } else if (NON_LITERAL_SET.count(c)) {
+            return std::nullopt;
+        }
+        prefix.text += c;
+    }
+
+    // Length bounds apply to code points in the decoded string.
+    const int length = std::count_if(prefix.text.begin(), prefix.text.end(), [](unsigned char c) {
+        return (c & 0xc0) != 0x80;
+    });
+    prefix.min_tail = std::max(0, schema.min_length - length);
+    if (schema.max_length >= 0) {
+        prefix.max_tail = schema.max_length - length;
+        if (prefix.min_tail > prefix.max_tail) {
+            throw std::invalid_argument("string length constraints incompatible with pattern prefix");
+        }
+    }
+    return prefix;
+}
+
 class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
@@ -414,7 +451,20 @@ private:
         using std::runtime_error::runtime_error;
     };
 
-    std::string _visit_pattern(const std::string & pattern, const std::string & name) {
+    std::string _visit_pattern(const common_chat_schema_string & schema, const std::string & name) {
+        const auto & pattern = schema.pattern;
+        if (const auto prefix = common_schema_literal_prefix(schema)) {
+            std::string start = json(prefix->text).dump();
+            start.pop_back(); // leave the JSON string open for the suffix
+            std::string rule = format_literal(start);
+            if (prefix->max_tail != 0) {
+                const auto char_rule = _add_primitive("char", PRIMITIVE_RULES.at("char"));
+                const int max_tail = prefix->max_tail < 0 ? std::numeric_limits<int>::max() : prefix->max_tail;
+                rule += " " + build_repetition(char_rule, prefix->min_tail, max_tail);
+            }
+            return _add_rule(name, rule + " " + format_literal("\""));
+        }
+
         auto rules_snapshot = _rules;
         try {
             return _pattern_to_rule(pattern, name);
@@ -1005,7 +1055,7 @@ public:
             case common_chat_schema::KIND_STRING: {
                 const auto & str = as<common_chat_schema_string>(schema);
                 if (!str.pattern.empty()) {
-                    return _visit_pattern(str.pattern, rule_name);
+                    return _visit_pattern(str, rule_name);
                 }
                 if (str.format == common_chat_schema::FORMAT_UUID) {
                     return _visit_primitive(rule_name, "uuid");

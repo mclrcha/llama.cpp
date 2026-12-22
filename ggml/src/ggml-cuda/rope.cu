@@ -829,13 +829,29 @@ static __device__ __forceinline__ void rms_norm_mul_rope_row(RMS_NORM_MUL_ROPE_P
     const float * mulc = mul + mul_sample*mul_s03 + mul_channel*mul_s02 + mul_row*mul_s01;
 
     float tmp = 0.0f;
-
-    for (int col = tid; col < ncols; col += block_size) {
-        const float xi = ggml_cuda_cast<float>(xc[col]);
-        tmp += xi * xi;
+#if defined(GGML_USE_HIP)
+    if constexpr (block_size == 32) {
+        // RDNA4, 128 columns. Reproduce the original four non-empty
+        // wave sums, then reduce the four partial sums in the original order.
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float xi = ggml_cuda_cast<float>(xc[32*i + tid]);
+            // Round the square before the first shuffle, as in the multi-wave loop.
+            const float sum = warp_reduce_sum<32>(__fmaf_rn(xi, xi, 0.0f));
+            if (tid == i) {
+                tmp = sum;
+            }
+        }
+        tmp = warp_reduce_sum<32>(tmp);
+    } else
+#endif
+    {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = ggml_cuda_cast<float>(xc[col]);
+            tmp += xi * xi;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
     }
-
-    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
 
     const float scale = rsqrtf(tmp/ncols + eps);
 
@@ -934,7 +950,7 @@ static void rms_norm_mul_rope_cuda(
         const rope_corr_dims corr_dims,
         const float * freq_factors,
         const int64_t * row_indices, const int set_rows_stride,
-        const bool is_neox, const int mrope, const mrope_sections sections, cudaStream_t stream) {
+        const bool is_neox, const int mrope, const mrope_sections sections, [[maybe_unused]] int cc, cudaStream_t stream) {
     GGML_ASSERT(ncols % 2 == 0);
 
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
@@ -954,6 +970,18 @@ static void rms_norm_mul_rope_cuda(
     const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);
     const uint3 mul_nchannels_packed = init_fastdiv_values(mul_nchannels);
     const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_nsamples);
+
+#if defined(GGML_USE_HIP)
+    if (ncols == 128 && !freq_factors && !grid_stride && GGML_CUDA_CC_IS_RDNA4(cc)) {
+        const ggml_cuda_kernel_launch_params params = {blocks_num, dim3(32, 1, 1), 0, stream};
+        ggml_cuda_kernel_launch(rms_norm_mul_rope<32, false, T, D, false>, params,
+            x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
+            mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+            n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+            freq_factors, row_indices, set_rows_stride, is_neox, mrope, sections);
+        return;
+    }
+#endif
 
     if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
@@ -1074,7 +1102,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
-            freq_factors, row_indices, set_rows_stride, is_neox, mrope, sections, stream);
+            freq_factors, row_indices, set_rows_stride, is_neox, mrope, sections, ggml_cuda_info().devices[ctx.device].cc, stream);
     };
 
     if (x->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F32) {

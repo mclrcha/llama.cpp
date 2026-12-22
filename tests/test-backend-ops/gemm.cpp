@@ -959,6 +959,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6656, 8, width, {1, 1}, {1, 1}));
     }
 
+    // Muse DFlash2, including both directions of the Q8_0 MLP.
+    for (int64_t width : {1024, 1664, 4096, 19968}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, width, 8, 6656, {1, 1}, {1, 1}));
+        if (width >= 4096) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6656, 8, width, {1, 1}, {1, 1}));
+        }
+    }
+
     // Large dense Q4_K/Q5_K rows: both sides of the stored-sum dispatch boundary.
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
         for (int64_t k : {3840, 4096, 5120, 17408}) {

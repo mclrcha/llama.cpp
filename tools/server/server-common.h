@@ -625,7 +625,9 @@ struct server_metrics {
 // other utils
 //
 
-std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top);
+// Return only the leading n_top entries and report the sampled token separately.
+std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top,
+        llama_token sampled, float & sampled_prob);
 
 std::string safe_json_to_str(const json & data);
 

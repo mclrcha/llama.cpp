@@ -1897,23 +1897,21 @@ json format_response_rerank(
 // other utils
 //
 
-std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top) {
-    std::vector<llama_token_data> cur;
-
-    const auto * logits = llama_get_logits_ith(ctx, idx);
-    const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
-
+std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top,
+        llama_token sampled, float & sampled_prob) {
+    // Keep scratch local to the decoding thread. Preserve partial_sort's
+    // permutation because it determines the floating-point softmax sum.
+    static thread_local std::vector<llama_token_data> cur;
+    const float * logits = llama_get_logits_ith(ctx, idx);
     const int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    if (!logits || n_logits == 0) {
+        return {};
+    }
 
+    const llama_token * ids = llama_get_sampled_candidates_ith(ctx, idx);
     cur.resize(n_logits);
-    if (sampled_ids) {
-        for (int i = 0; i < n_logits; i++) {
-            cur[i] = llama_token_data{sampled_ids[i], logits[i], 0.0f};
-        }
-    } else {
-        for (llama_token token_id = 0; token_id < n_logits; token_id++) {
-            cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
-        }
+    for (int i = 0; i < n_logits; ++i) {
+        cur[i] = { ids ? ids[i] : i, logits[i], 0.0f };
     }
 
     // sort tokens by logits (partial: only the leading `n_top` need ordering)
@@ -1937,16 +1935,23 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
         }
     }
     float cum_sum = 0.0f;
-    for (auto & t : cur) {
-        float p = expf(t.logit - max_l);
-        t.p = p;
-        cum_sum += p;
-    }
-    for (auto & t : cur) {
-        t.p /= cum_sum;
+    for (const auto & t : cur) {
+        cum_sum += expf(t.logit - max_l);
     }
 
-    return cur;
+    // Only the requested entries and the selected token need probabilities.
+    // The selected token can be outside the top list or in a remapped row.
+    int selected = sampled;
+    if (ids && (selected < 0 || selected >= n_logits || ids[selected] != sampled)) {
+        selected = std::find(ids, ids + n_logits, sampled) - ids;
+    }
+    if (selected >= 0 && selected < n_logits) {
+        sampled_prob = expf(logits[selected] - max_l) / cum_sum;
+    }
+    for (size_t i = 0; i < n_top; ++i) {
+        cur[i].p = expf(cur[i].logit - max_l) / cum_sum;
+    }
+    return { cur.begin(), cur.begin() + n_top };
 }
 
 std::string safe_json_to_str(const json & data) {

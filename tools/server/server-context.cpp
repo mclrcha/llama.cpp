@@ -2583,27 +2583,10 @@ private:
                 });
             }
         } else {
-            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
-            const size_t max_probs = cur.size();
-            const size_t n_probs = std::min(max_probs, n_probs_request);
-
-            // set probability for sampled token
-            for (size_t i = 0; i < max_probs; i++) {
-                // set probability for sampled token
-                if (cur[i].id == result.tok) {
-                    result.prob = cur[i].p;
-                    break;
-                }
-            }
-
-            // set probability for top n_probs tokens
-            result.probs.reserve(n_probs);
-            for (size_t i = 0; i < n_probs; i++) {
-                result.probs.push_back({
-                    cur[i].id,
-                    common_token_to_piece(ctx_tgt, cur[i].id, special),
-                    cur[i].p
-                });
+            const auto top = get_token_probabilities(ctx_tgt, idx, n_probs_request, result.tok, result.prob);
+            result.probs.reserve(top.size());
+            for (const auto & token : top) {
+                result.probs.push_back({ token.id, common_token_to_piece(ctx_tgt, token.id, special), token.p });
             }
         }
     }

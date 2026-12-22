@@ -231,6 +231,37 @@ def test_multi_requests_parallel(n_slots: int, n_requests: int):
         assert match_regex("(wise|kind|owl|answer)+", res.body["content"])
 
 
+def test_draft_selected_outside_top_probs():
+    # Requesting fewer alternatives must not lose the sampled token's probability.
+    server.start()
+    data = {
+        "prompt": "The day started with",
+        "temperature": 2.0,
+        "top_k": 8,
+        "top_p": 1.0,
+        "min_p": 0.0,
+        "seed": 919,
+        "n_predict": 32,
+        "cache_prompt": False,
+        "ignore_eos": True,
+    }
+    results = []
+    for n in (1, 8):
+        res = server.make_request("POST", "/completion", data={**data, "n_probs": n})
+        assert res.status_code == 200
+        assert res.body["timings"]["draft_n"] > 0
+        results.append(res.body["completion_probabilities"])
+    small, large = results
+    assert len(small) == len(large) == 32
+    assert any(row["id"] != row["top_logprobs"][0]["id"] for row in small)
+    for a, b in zip(small, large):
+        assert a["id"] == b["id"]
+        assert len(a["top_logprobs"]) == 1
+        assert len(b["top_logprobs"]) == 8
+        selected = next(t for t in b["top_logprobs"] if t["id"] == b["id"])
+        assert a["logprob"] == pytest.approx(selected["logprob"], abs=1e-4)
+
+
 def test_draft_post_sampling_probs():
     # Check every position, including accepted drafts and the extra target token.
     server.start()

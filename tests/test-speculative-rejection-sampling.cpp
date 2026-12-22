@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "sampling-topk.h"
 #include "speculative.h"
 #include "speculative-dflash2-probs.h"
 #include "llama.h"
@@ -70,6 +71,11 @@ static bool test_snapshot_candidates(llama_model * model, llama_context * ctx) {
     params.xtc_probability = 1.0f;
     params.xtc_threshold = 0.0f;
     common_sampler_ptr src(common_sampler_init(model, params));
+    auto empty = [](common_sampler * smpl) {
+        const auto * a = common_sampler_get_candidates(smpl, true);
+        return a->size == 0 && a->selected == -1 && a->sorted && !a->data;
+    };
+    GGML_ASSERT(empty(src.get()));
     common_sampler_sample(src.get(), ctx, -1);
     const auto * active = common_sampler_get_candidates(src.get(), false);
     common_sampler_ptr clone(common_sampler_clone(src.get()));
@@ -85,7 +91,20 @@ static bool test_snapshot_candidates(llama_model * model, llama_context * ctx) {
             LOG_ERR("%s: %s independent=%d same=%d\n", __func__, smpl == clone.get() ? "clone" : "copy", independent, same);
             ok = false;
         }
+        common_sampler_reset(smpl);
+        GGML_ASSERT(empty(smpl));
     }
+    common_sampler_copy(copy.get(), src.get());
+    GGML_ASSERT(empty(src.get()));
+
+    // Refill and resample after copying a single active candidate. The original
+    // backing array was larger, and its discarded prefix must not be required.
+    common_sampler_sample(src.get(), ctx, -1);
+    common_sampler_copy(src.get(), copy.get());
+    common_sampler_ptr again(common_sampler_clone(src.get()));
+    const auto id = common_sampler_sample(src.get(), ctx, -1);
+    GGML_ASSERT(common_sampler_sample(copy.get(), ctx, -1) == id);
+    GGML_ASSERT(common_sampler_sample(again.get(), ctx, -1) == id);
     return ok;
 }
 
@@ -280,7 +299,64 @@ static std::optional<parsed_args> parse_n_trials_arg(int argc, char ** argv, int
     return result;
 }
 
+static void test_top_k_candidates() {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (!__builtin_cpu_supports("avx2")) {
+        return;
+    }
+    std::mt19937 rng(401);
+    std::vector<llama_token_data> dense, filtered, avx2;
+    const float dummy = 0;
+    GGML_ASSERT(!collect_top_k_candidates(&dummy, 1, 1, filtered));
+    GGML_ASSERT(!collect_top_k_candidates(&dummy, 8192, 0, filtered));
+    GGML_ASSERT(!collect_top_k_candidates(&dummy, 8192, 2048, filtered));
+    for (int n : { 8192, 8199, 32769, 201856 }) {
+        std::vector<float> logits(n);
+        dense.resize(n);
+        const llama_logit_bias bias[] = { {0, -INFINITY}, {n-1, -INFINITY}, {5021, -INFINITY} };
+        auto * suppress = llama_sampler_init_logit_bias(n, 3, bias);
+        for (int k : { 1, 7, 64, 128 }) {
+            auto * top_k = llama_sampler_init_top_k(k);
+            for (int trial = 0; trial < 16; ++trial) {
+                for (int i = 0; i < n; ++i) {
+                    // Exercise ties, entirely masked prefixes and hits on suppressed tokens.
+                    logits[i] = trial == 0 ? 1.f : trial == 1 && i < 2048 ? -INFINITY :
+                                float(rng() % (trial < 8 ? 32 : 100000));
+                    dense[i] = { i, logits[i], 0.f };
+                }
+                GGML_ASSERT(collect_top_k_candidates(logits.data(), n, k + 3, filtered));
+                GGML_ASSERT(collect_top_k_candidates(logits.data(), n, k + 3, avx2, false));
+                GGML_ASSERT(avx2.size() == filtered.size());
+                for (size_t i = 0; i < avx2.size(); ++i) {
+                    GGML_ASSERT(avx2[i].id == filtered[i].id && avx2[i].logit == filtered[i].logit);
+                }
+                llama_token_data_array a = { dense.data(), dense.size(), -1, false };
+                llama_token_data_array b = { filtered.data(), filtered.size(), -1, false };
+                for (auto * data : { &a, &b }) {
+                    llama_sampler_apply(suppress, data);
+                    llama_sampler_apply(top_k, data);
+                }
+                GGML_ASSERT(a.size == b.size);
+                for (size_t i = 0; i < a.size; ++i) {
+                    GGML_ASSERT(a.data[i].id == b.data[i].id && a.data[i].logit == b.data[i].logit);
+                }
+            }
+            llama_sampler_free(top_k);
+        }
+        llama_sampler_free(suppress);
+        for (int id : { 0, 2048, n-1 }) {
+            logits[id] = NAN;
+            GGML_ASSERT(!collect_top_k_candidates(logits.data(), n, 67, filtered));
+            logits[id] = INFINITY;
+            GGML_ASSERT(!collect_top_k_candidates(logits.data(), n, 67, filtered));
+            logits[id] = 0;
+        }
+    }
+#endif
+}
+
 int main(int argc, char ** argv) {
+    test_top_k_candidates();
     std::setlocale(LC_NUMERIC, "C");
 
     common_params params;

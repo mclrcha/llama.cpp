@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "sampling-topk.h"
 
 #include "common.h"
 #include "fit.h"
@@ -8,10 +9,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <array>
-#if defined(__x86_64__) && defined(__GNUC__)
-#include <immintrin.h>
-#endif
 
 #include <cctype>
 #include <climits>
@@ -114,50 +111,6 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
-// Only discard tokens that cannot enter top-k after the upcoming suppressions.
-#if defined(__x86_64__) && defined(__GNUC__)
-__attribute__((target("avx2")))
-static bool collect_top_k_candidates(const float * logits, int count, int rank, std::vector<llama_token_data> & cur) {
-    constexpr int prefix = 2048;
-    if (count < 4*prefix || rank <= 0 || rank >= prefix) {
-        return false;
-    }
-    std::array<float, prefix> scores;
-    std::copy_n(logits, prefix, scores.begin());
-    if (std::any_of(scores.begin(), scores.end(), [](float v) { return std::isnan(v); })) {
-        return false;
-    }
-    std::nth_element(scores.begin(), scores.begin() + rank - 1, scores.end(), std::greater<float>());
-    const float cutoff = scores[rank - 1];
-    const __m256 threshold = _mm256_set1_ps(cutoff);
-    cur.resize(prefix);
-    for (int i = 0; i < prefix; ++i) {
-        cur[i] = {i, logits[i], 0.0f};
-    }
-    int i = prefix;
-    for (; i + 8 <= count; i += 8) {
-        const auto values = _mm256_loadu_ps(logits + i);
-        const int keep = _mm256_movemask_ps(_mm256_cmp_ps(values, threshold, _CMP_NLT_UQ));
-        for (unsigned m = keep; m; m &= m - 1) {
-            const int id = i + __builtin_ctz(m);
-            if (std::isnan(logits[id])) {
-                return false;
-            }
-            cur.push_back({id, logits[id], 0.0f});
-        }
-    }
-    for (; i < count; ++i) {
-        if (std::isnan(logits[i])) {
-            return false;
-        }
-        if (logits[i] >= cutoff) {
-            cur.push_back({i, logits[i], 0.0f});
-        }
-    }
-    return true;
-}
-#endif
-
 struct common_sampler {
     common_params_sampling params;
 
@@ -179,16 +132,23 @@ struct common_sampler {
     std::vector<llama_token_data> rejection_residual = {};
     std::vector<llama_token_data> rejection_mask     = {};
 
-    // XTC can advance the active view into the candidates buffer.
-    void restore_candidate_view(const common_sampler & src) {
+    // Top-k can shrink the view and XTC can advance it. The next set_logits
+    // replaces the backing buffer, so snapshots only need the active range.
+    void copy_candidates(const common_sampler & src) {
         cur_p = src.cur_p;
-        if (cur_p.data) {
-            cur_p.data = cur.data() + (src.cur_p.data - src.cur.data());
+        if (cur_p.size) {
+            cur.assign(src.cur_p.data, src.cur_p.data + src.cur_p.size);
+            cur_p.data = cur.data();
+        } else {
+            cur.clear();
+            cur_p.data = nullptr;
         }
     }
 
     void reset() {
         prev.clear();
+        cur.clear();
+        cur_p = { nullptr, 0, -1, false };
 
         llama_sampler_reset(chain);
     }
@@ -516,21 +476,24 @@ struct common_sampler * common_sampler_init(
         /* .chain   = */ chain,
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .cur_p   = */ { nullptr, 0, -1, false },
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
     const char * topk_env = std::getenv("LAB_TOPK_CPU");
     if (topk_env && std::atoi(topk_env) != 0 && !grmr && !params.backend_sampling && params.mirostat == 0 &&
-            params.top_k > 0 && params.top_k <= 128 &&
+            params.n_probs == 0 && params.top_k > 0 && params.top_k <= 128 &&
             std::all_of(params.logit_bias.begin(), params.logit_bias.end(), [](const llama_logit_bias & b) { return b.bias == -INFINITY; })) {
         // With k+s scores from the prefix, at least k survive even if every suppression hits it.
         int32_t n_suppress = 0;
         llama_vocab_get_suppress_tokens(vocab, &n_suppress);
         for (auto op : params.samplers) {
             if (op == COMMON_SAMPLER_TYPE_TOP_K) {
-                result->prefilter_rank = params.top_k + n_suppress + (int) params.logit_bias.size();
+                const size_t rank = params.logit_bias.size() + size_t(n_suppress) + params.top_k;
+                if (rank <= INT_MAX) {
+                    result->prefilter_rank = int(rank);
+                }
                 break;
             }
             if ((op == COMMON_SAMPLER_TYPE_PENALTIES && params.penalty_repeat == 1.0f && params.penalty_present == 0.0f && params.penalty_freq == 0.0f) ||
@@ -620,12 +583,12 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
+        /* .cur     = */ {},
         /* .cur_p   = */ {},
         /* .rng     = */ gsmpl->rng,
         /* .prefilter_rank = */ gsmpl->prefilter_rank,
     };
-    clone->restore_candidate_view(*gsmpl);
+    clone->copy_candidates(*gsmpl);
     return clone;
 }
 
@@ -643,8 +606,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->restore_candidate_view(*src);
+    dst->copy_candidates(*src);
     dst->rng        = src->rng;
     dst->prefilter_rank = src->prefilter_rank;
     dst->t_total_us = src->t_total_us;
@@ -971,16 +933,23 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
 
     auto * res = &gsmpl->cur_p;
 
+    if (res->size == 0) {
+        res->sorted = do_sort || res->sorted;
+        return res;
+    }
+
     if (do_sort && !res->sorted) {
         // remember the selected token before sorting
-        const llama_token id = res->data[res->selected].id;
+        const llama_token id = res->selected >= 0 && size_t(res->selected) < res->size
+                ? res->data[res->selected].id : LLAMA_TOKEN_NULL;
 
         std::sort(res->data, res->data + res->size, [](const llama_token_data & a, const llama_token_data & b) {
             return a.p > b.p;
         });
 
         // restore the selected token after sorting
-        for (size_t i = 0; i < res->size; ++i) {
+        res->selected = -1;
+        for (size_t i = 0; id != LLAMA_TOKEN_NULL && i < res->size; ++i) {
             if (res->data[i].id == id) {
                 res->selected = i;
                 break;

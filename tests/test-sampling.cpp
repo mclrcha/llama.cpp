@@ -335,8 +335,41 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_logit_bias_sparse() {
+    // User biases and model suppression may refer to the same token.
+    const llama_logit_bias bias[] = { { 3, 0.5f }, { 1, 0.75f }, { 3, -INFINITY }, { 1, -0.5f } };
+    auto * sampler = llama_sampler_init_logit_bias(4, 4, bias);
+    llama_token_data dense[] = { {0, 0, 0}, {1, 2, 0}, {2, 3, 0}, {3, 4, 0} };
+    llama_token_data small[] = { dense[1], dense[3] };
+    llama_token_data_array a = { dense, 4, -1, false };
+    llama_token_data_array b = { small, 2, -1, false };
+    llama_sampler_apply(sampler, &a);
+    llama_sampler_apply(sampler, &b);
+    GGML_ASSERT(small[1].logit == dense[3].logit && small[1].logit == -INFINITY);
+    GGML_ASSERT(small[0].logit == dense[1].logit && small[0].logit == 2.25f);
+    llama_sampler_free(sampler);
+}
+
+static void test_logit_bias_sorted() {
+    for (llama_token id : { 1, 7 }) {
+        const llama_logit_bias bias[] = { { id, 3.0f } };
+        auto * sampler = llama_sampler_init_logit_bias(8, 1, bias);
+        auto * top_k = llama_sampler_init_top_k(1);
+        llama_token_data data[] = { {0, 2, 0}, {id, 1, 0} };
+        llama_token_data_array a = { data, 2, -1, true };
+        llama_sampler_apply(sampler, &a);
+        GGML_ASSERT(!a.sorted);
+        llama_sampler_apply(top_k, &a);
+        GGML_ASSERT(a.size == 1 && a.data[0].id == id);
+        llama_sampler_free(top_k);
+        llama_sampler_free(sampler);
+    }
+}
+
 int main(void) {
     ggml_time_init();
+    test_logit_bias_sparse();
+    test_logit_bias_sorted();
 
     test_dist_singleton_rng();
 

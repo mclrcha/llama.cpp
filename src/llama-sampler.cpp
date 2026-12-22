@@ -3911,6 +3911,7 @@ static void llama_sampler_logit_bias_apply(struct llama_sampler * smpl, llama_to
     for (const auto & lb : ctx->logit_bias) {
         if (lb.token >= 0 && cur_p->size > (size_t) lb.token && cur_p->data[lb.token].id == lb.token) {
             cur_p->data[lb.token].logit += lb.bias;
+            cur_p->sorted = false;
         } else {
             ctx->to_search.push_back(lb);
         }
@@ -3924,8 +3925,9 @@ static void llama_sampler_logit_bias_apply(struct llama_sampler * smpl, llama_to
     for (size_t i = 0; i < cur_p->size; ++i) {
         for (const auto & lb : ctx->to_search) {
             if (cur_p->data[i].id == lb.token) {
+                // Apply repeated entries in order, just like the dense path.
                 cur_p->data[i].logit += lb.bias;
-                break;
+                cur_p->sorted = false;
             }
         }
     }

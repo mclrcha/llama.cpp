@@ -8,7 +8,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -219,6 +218,47 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
+// A generation template continues the prompt. SentencePiece can prepend a
+// synthetic space and merge it with the first real piece (e.g. " {").
+static llama_tokens tokenize_generation_prompt(const llama_vocab * vocab, const std::string & prompt) {
+    auto tokens = common_tokenize(vocab, prompt, false, true);
+    if (tokens.empty()) {
+        return tokens;
+    }
+
+    const auto first = common_token_to_piece(vocab, tokens.front(), true);
+    if (first.empty() || first.front() != ' ') {
+        return tokens;
+    }
+
+    const auto render = [&](const llama_tokens & ids) {
+        std::string text;
+        for (auto id : ids) {
+            text += common_token_to_piece(vocab, id, true);
+        }
+        return text;
+    };
+    if (render(tokens) != " " + prompt) {
+        return tokens;
+    }
+    if (first.size() == 1) {
+        tokens.erase(tokens.begin());
+        return tokens;
+    }
+
+    // Tokenize after a line break to keep the implicit prefix separate.
+    // Only substitute a continuation that reproduces the exact template.
+    const auto prefix = common_tokenize(vocab, "\n", false, true);
+    auto continuation = common_tokenize(vocab, "\n" + prompt, false, true);
+    if (continuation.size() > prefix.size() && std::equal(prefix.begin(), prefix.end(), continuation.begin())) {
+        continuation.erase(continuation.begin(), continuation.begin() + prefix.size());
+        if (render(continuation) == prompt) {
+            return continuation;
+        }
+    }
+    return tokens;
+}
+
 struct common_sampler * common_sampler_init(
         const struct llama_model * model,
         struct common_params_sampling & params) {
@@ -318,27 +358,19 @@ struct common_sampler * common_sampler_init(
         throw std::runtime_error("failed to parse grammar");
     }
 
-    // Compute prefill tokens from the generation prompt
-    std::vector<llama_token> prefill_tokens;
-    if (!params.generation_prompt.empty()) {
+    const bool prefill_grammar = grmr && !params.grammar_lazy && common_grammar_needs_prefill(params.grammar);
+    const bool use_budget = !params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() &&
+            (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control);
+    llama_tokens prefill_tokens;
+    if ((prefill_grammar || use_budget) && !params.generation_prompt.empty()) {
         GGML_ASSERT(vocab != nullptr);
-        auto tokens = common_tokenize(vocab, params.generation_prompt, false, true);
-        for (size_t i = 0; i < tokens.size(); i++) {
-            std::string piece = common_token_to_piece(vocab, tokens[i], true);
-            if (i == 0 && !piece.empty() && std::isspace(static_cast<unsigned char>(piece[0])) &&
-                    !std::isspace(static_cast<unsigned char>(params.generation_prompt[0]))) {
-                // Some tokenizers will add a space before the first special token, need to exclude
-                continue;
-            }
-            LOG_DBG("%s: prefill token: %d = %s\n", __func__, tokens[i], piece.c_str());
-            prefill_tokens.push_back(tokens[i]);
-        }
+        prefill_tokens = tokenize_generation_prompt(vocab, params.generation_prompt);
     }
 
     // Feed generation prompt tokens to the grammar sampler so it advances past
     // tokens the template already placed in the prompt.
     // Only applies to output-format and tool-call grammars; user-supplied grammars must not be prefilled.
-    if (grmr && !params.grammar_lazy && common_grammar_needs_prefill(params.grammar)) {
+    if (prefill_grammar) {
         try {
             for (const auto & token : prefill_tokens) {
                 llama_sampler_accept(grmr, token);
@@ -352,7 +384,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    if (use_budget) {
         rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},

@@ -4,7 +4,6 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "mmq-few.cuh"
-#include "mmq-shared.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"

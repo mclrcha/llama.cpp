@@ -9,7 +9,6 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
-#include "mmq-shared.cuh"
 #include "internal-ops.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -2070,7 +2069,7 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 
 // Only the common input is shared. Each projection keeps its scale and kernel,
 // and writes its own output in graph order, on the same stream.
-static int ggml_cuda_try_mmq_shared(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int available) {
+static int ggml_cuda_try_fuse_mmq_few(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int available) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_tensor * y = nodes[0]->src[1];
     if (available < 2 || nodes[1]->op != GGML_OP_MUL_MAT || nodes[1]->src[1] != y ||
@@ -2079,13 +2078,11 @@ static int ggml_cuda_try_mmq_shared(ggml_backend_cuda_context & ctx, ggml_tensor
         return 0;
     }
 
-    const ggml_prec prec = ggml_prec_get_src(nodes[0], 1);
-    const bool few = ggml_cuda_should_use_mmq_few(nodes[0]->src[0], y, nullptr, nodes[0], cc);
-    if (!few && (y->ne[1] < 128 || !ggml_cuda_mmq_prec_src1_supported(prec) ||
-            !ggml_cuda_should_use_mmq(GGML_TYPE_NVFP4, cc, y->ne[1], 0))) {
+    if (!ggml_cuda_should_use_mmq_few(nodes[0]->src[0], y, nullptr, nodes[0], cc)) {
         return 0;
     }
 
+    const ggml_prec prec = ggml_prec_get_src(nodes[0], 1);
     int count = 0;
     for (; count < available && count < 4; ++count) {
         const ggml_tensor * out = nodes[count];
@@ -2100,18 +2097,14 @@ static int ggml_cuda_try_mmq_shared(ggml_backend_cuda_context & ctx, ggml_tensor
         if (x->type != GGML_TYPE_NVFP4 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) ||
                 ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
                 !ggml_cuda_mm_weight_scale_fusable(out) ||
-                (few ? !ggml_cuda_should_use_mmq_few(x, y, nullptr, out, cc) : ggml_cuda_mmq_needs_fallback(x->ne[1]))) {
+                (count > 0 && !ggml_cuda_should_use_mmq_few(x, y, nullptr, out, cc))) {
             break;
         }
     }
     if (count < 2) {
         return 0;
     }
-    if (few) {
-        return ggml_cuda_try_mmq_few_shared(ctx, nodes, count) ? count - 1 : 0;
-    }
-    ggml_cuda_mul_mat_q_shared(ctx, nodes, count);
-    return count - 1;
+    return ggml_cuda_try_mmq_few_shared(ctx, nodes, count) ? count - 1 : 0;
 }
 
 // try and fuse nodes and return the number of nodes to skip
@@ -2539,7 +2532,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_NVFP4) {
-        if (int n = ggml_cuda_try_mmq_shared(*cuda_ctx, &cgraph->nodes[i], cgraph->n_nodes - i)) {
+        if (int n = ggml_cuda_try_fuse_mmq_few(*cuda_ctx, &cgraph->nodes[i], cgraph->n_nodes - i)) {
             return n;
         }
     }

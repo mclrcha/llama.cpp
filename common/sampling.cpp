@@ -132,11 +132,34 @@ struct common_sampler {
 
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
+    bool rng_used = false;
+
+    // The generation template may already have entered the grammar or a
+    // reasoning block before any generated token was accepted.
+    llama_tokens prefill_tokens;
 
     void reset() {
+        if (!prev.empty() && (grmr || rbudget)) {
+            llama_sampler_reset(grmr);
+            llama_sampler_reset(rbudget);
+            const bool prefill_grammar = grmr && !params.grammar_lazy && common_grammar_needs_prefill(params.grammar);
+            for (const llama_token id : prefill_tokens) {
+                if (prefill_grammar) {
+                    llama_sampler_accept(grmr, id);
+                }
+                if (rbudget) {
+                    llama_sampler_accept(rbudget, id);
+                }
+            }
+        }
         prev.clear();
-
+        cur.clear();
+        cur_p = { nullptr, 0, -1, false };
         llama_sampler_reset(chain);
+        if (rng_used) {
+            rng.seed(llama_sampler_get_seed(chain) ^ 0x9e3779b9u);
+            rng_used = false;
+        }
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -302,7 +325,8 @@ struct common_sampler * common_sampler_init(
         auto tokens = common_tokenize(vocab, params.generation_prompt, false, true);
         for (size_t i = 0; i < tokens.size(); i++) {
             std::string piece = common_token_to_piece(vocab, tokens[i], true);
-            if (i == 0 && std::isspace(piece[0]) && !std::isspace(params.generation_prompt[0])) {
+            if (i == 0 && !piece.empty() && std::isspace(static_cast<unsigned char>(piece[0])) &&
+                    !std::isspace(static_cast<unsigned char>(params.generation_prompt[0]))) {
                 // Some tokenizers will add a space before the first special token, need to exclude
                 continue;
             }
@@ -454,9 +478,11 @@ struct common_sampler * common_sampler_init(
         /* .chain   = */ chain,
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .cur_p   = */ { nullptr, 0, -1, false },
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .rng_used       = */ false,
+        /* .prefill_tokens = */ std::move(prefill_tokens),
     };
 
     return result;
@@ -539,8 +565,10 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .cur_p   = */ { nullptr, 0, -1, false },
         /* .rng     = */ gsmpl->rng,
+        /* .rng_used       = */ gsmpl->rng_used,
+        /* .prefill_tokens = */ gsmpl->prefill_tokens,
         /* .t_total_us = */ gsmpl->t_total_us,
     };
     clone->copy_candidates(*gsmpl);
@@ -562,7 +590,9 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->params     = src->params;
     dst->prev       = src->prev;
     dst->copy_candidates(*src);
-    dst->rng        = src->rng;
+    dst->rng            = src->rng;
+    dst->rng_used       = src->rng_used;
+    dst->prefill_tokens = src->prefill_tokens;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -696,7 +726,7 @@ static bool common_sampler_fast_candidates(struct common_sampler * gsmpl, struct
         int32_t n_cand = 0;
         const llama_token * cand_ids = nullptr;
         const float * cand_vals = nullptr;
-        if (llama_get_logits_topk_ith(ctx, idx, &n_cand, &cand_ids, &cand_vals)) {
+        if (llama_get_logits_topk_ith(ctx, idx, &n_cand, &cand_ids, &cand_vals) && n_cand > k) {
             static thread_local std::vector<llama_token_data> cand;
             cand.clear();
             for (int32_t i = 0; i < n_cand; ++i) {
@@ -801,7 +831,8 @@ static bool common_sampler_fast_candidates(struct common_sampler * gsmpl, struct
 
     // uniqueness of the top-k (and of its order): the k+1 best logits must be distinct
     const int n_check = std::min<int>(k + 1, cur.size());
-    std::vector<float> best(cur.size());
+    static thread_local std::vector<float> best;
+    best.resize(cur.size());
     for (size_t i = 0; i < cur.size(); ++i) {
         best[i] = cur[i].logit;
     }
@@ -960,6 +991,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
+
+    gsmpl->rng_used = true;
 
     // draws come from the sampler's own stream, so they stay independent of what was drafted
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);

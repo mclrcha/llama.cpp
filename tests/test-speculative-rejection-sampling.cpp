@@ -110,6 +110,54 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
         }
     }
 
+    // A forced reasoning terminator must not leak into the next request.
+    {
+        auto budget = sampling;
+        const llama_token forced = (dist_tgt->data[0].id + 1) % n_vocab;
+        budget.temp = 0.0f;
+        budget.reasoning_budget_tokens = 0;
+        budget.reasoning_budget_start = { 1 };
+        budget.reasoning_budget_end = { { forced } };
+        budget.reasoning_budget_forced = { forced };
+        common_sampler_ptr verifier(common_sampler_init(model_tgt, budget));
+        common_sampler_accept(verifier.get(), 1, true);
+        if (common_sampler_sample(verifier.get(), ctx_tgt, -1) != forced) {
+            LOG_ERR("reasoning budget did not force the terminator\n");
+            return 1;
+        }
+        common_sampler_reset(verifier.get());
+        if (common_sampler_sample(verifier.get(), ctx_tgt, -1) != dist_tgt->data[0].id) {
+            LOG_ERR("reasoning budget leaked into a reset sampler\n");
+            return 1;
+        }
+    }
+
+    // A reused fixed-seed sampler must match a fresh one. A point-mass
+    // proposal exercises both the acceptance and the residual draws.
+    {
+        common_sampler_ptr verifier(common_sampler_init(model_tgt, sampling));
+        const llama_token proposal = dist_tgt->data[0].id;
+        const std::vector<std::vector<llama_token_data>> point = { { { proposal, 0.0f, 1.0f } } };
+        auto draw = [&]() {
+            llama_tokens draws;
+            for (int i = 0; i < 32; ++i) {
+                const auto ids = common_sampler_sample_and_accept_n_rejection(
+                    verifier.get(), ctx_tgt, { -1, -1 }, { proposal }, point, false);
+                draws.push_back(ids.front());
+            }
+            return draws;
+        };
+        const auto first = draw();
+        common_sampler_reset(verifier.get());
+        const auto * empty = common_sampler_get_candidates(verifier.get(), true);
+        const bool stale = empty->size != 0 || empty->data != nullptr;
+        const bool changed = draw() != first;
+        if (stale || changed) {
+            LOG_ERR("reset left stale candidates (%d) or changed rejection draws (%d)\n", stale, changed);
+            return 1;
+        }
+    }
+
     std::mt19937 rng(18);
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 

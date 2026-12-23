@@ -754,16 +754,23 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
-// In a dense prefill hundreds of query tiles read the same K/V blocks.
-// Convert only the current layer once into the existing per-op workspace.
-// During decode and for strided/gathered caches, unpack inside the MMA tile.
-static bool ggml_cuda_fattn_nvfp4_direct(const ggml_tensor * dst) {
+// Use the same decision to size the workspace and to launch the kernel.
+// More query tiles reuse the expanded K/V at long context. For short
+// prefixes the cost of the two conversion launches dominates.
+static bool ggml_cuda_fattn_nvfp4_direct(int device, const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return K->type == GGML_TYPE_NVFP4 && V->type == GGML_TYPE_NVFP4 &&
-            (Q->ne[1] < 128 || dst->src[5] != nullptr || !ggml_are_same_stride(K, V) ||
-             !ggml_is_contiguously_allocated(K) || !ggml_is_contiguously_allocated(V));
+    if (K->type != GGML_TYPE_NVFP4 || V->type != GGML_TYPE_NVFP4) {
+        return false;
+    }
+
+    int64_t min_queries = 128;
+    if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_BLACKWELL && K->ne[1] >= 4096) {
+        min_queries = K->ne[1] >= 256*1024 ? 32 : 48;
+    }
+    return Q->ne[1] < min_queries || dst->src[5] != nullptr || !ggml_are_same_stride(K, V) ||
+            !ggml_is_contiguously_allocated(K) || !ggml_is_contiguously_allocated(V);
 }
 
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -771,7 +778,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * V = dst->src[2];
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (ggml_cuda_fattn_nvfp4_direct(dst)) {
+    if (ggml_cuda_fattn_nvfp4_direct(ctx.device, dst)) {
         const int cc = ggml_cuda_info().devices[ctx.device].cc;
         if (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 8, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4>(ctx, dst);
@@ -1254,7 +1261,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = !ggml_cuda_fattn_nvfp4_direct(dst);
+            need_f16_K = !ggml_cuda_fattn_nvfp4_direct(device, dst);
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {

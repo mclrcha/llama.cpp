@@ -439,22 +439,34 @@ static __device__ __forceinline__ void dequantize_KV_nvfp4(const void * GGML_CUD
     const block_nvfp4 & block = ((const block_nvfp4 *) vx)[i0 / QK_NVFP4];
     const int sub   = (i0 % QK_NVFP4) / QK_NVFP4_SUB;
     const int shift = (i0 % QK_NVFP4_SUB) / 8 * 4;
-    const float d = ggml_cuda_ue4m3_to_fp32(block.d[sub]);
     uint32_t qs[2];
     ggml_cuda_memcpy_1<8, 4>(qs, block.qs + sub*8);
+#if defined(BLACKWELL_MMA_AVAILABLE) && CUDART_VERSION >= 12080
+    // Native E2M1 already includes the factor 1/2 of the integer table.
+    // Replicate the scale directly in both lanes, mapping NaNs to zero.
+    const uint8_t s = block.d[sub];
+    const uint16_t scale = (s & 0x7f) == 0x7f ? 0 : uint16_t(s)*0x101u;
+    const half2 d = static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2(scale, __NV_E4M3));
+
+    // Pair adjacent nibbles, then collect bytes 0 and 2 of each word.
+    const uint32_t a = (qs[0] >> shift) & 0x0f0f0f0fu;
+    const uint32_t b = (qs[1] >> shift) & 0x0f0f0f0fu;
+    const uint32_t packed = __byte_perm(a | (a >> 4), b | (b >> 4), 0x6420);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t q = packed >> (8*j);
+        const half2 v = static_cast<half2>(__nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1));
+        ((half2 *) dst)[j] = v * d;
+    }
+#else
+    const float d = ggml_cuda_ue4m3_to_fp32(block.d[sub]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const uint32_t pair = qs[j/2] >> (16*(j%2) + shift);
-#if defined(BLACKWELL_MMA_AVAILABLE) && CUDART_VERSION >= 12080
-        // The integer lookup table represents twice the native E2M1 value.
-        const uint8_t q = (pair & 0x0f) | ((pair >> 4) & 0xf0);
-        const half2 v = static_cast<half2>(__nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1));
-        ((half2 *) dst)[j] = v * __float2half2_rn(2.0f*d);
-#else
         const half2 v = make_half2(kvalues_mxfp4[pair & 0x0f], kvalues_mxfp4[(pair >> 8) & 0x0f]);
         ((half2 *) dst)[j] = v * __float2half2_rn(d);
-#endif
     }
+#endif
 #else
     GGML_UNUSED_VARS(vx, dst, i0);
     NO_DEVICE_CODE;
@@ -964,7 +976,11 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
+    // It indexes half2 pairs. A wider mask can have an odd row length
+    // even when n_kv_cols is a multiple of FATTN_KQ_STRIDE.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[3] == Q->ne[3] &&
+        reinterpret_cast<uintptr_t>(mask->data) % alignof(half2) == 0 &&
+        mask->nb[1] % sizeof(half2) == 0 && mask->nb[3] % sizeof(half2) == 0 &&
         Q->ne[1] % ncols1 == 0 && mask->ne[1]/ncols1 >= ntiles_x && n_kv_cols % FATTN_KQ_STRIDE == 0 &&
         (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {

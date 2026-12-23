@@ -193,6 +193,25 @@ static __device__ __forceinline__ uint8_t nvfp4_block_index(float x, float d) {
 // one sub-block, pairing positions j and j + 8 into a byte.
 static constexpr int NVFP4_BLOCK_THREADS = QK_NVFP4/2;
 
+// Independent midpoint comparisons for the eight
+// magnitudes of E2M1. Strict > keeps the first entry at exact ties.
+static __device__ __forceinline__ uint8_t nvfp4_midpoint_count(float x, float d) {
+    const float a = fabsf(x);
+    const int index = (a > 0.5f*d) + (a > 1.5f*d) + (a > 2.5f*d) + (a > 3.5f*d) +
+                      (a > 5.0f*d) + (a > 7.0f*d) + (a > 10.0f*d);
+    return index && d > 0.0f ? index | (x < 0.0f ? 8 : 0) : 0;
+}
+
+static __device__ __forceinline__ uint8_t nvfp4_block_pair(float lo, float hi, float d) {
+    // At |x| <= 4096 each positive UE4M3 half-scale is at least two
+    // FP32 ulps at x. Fall back as a pair for more extreme inputs,
+    // where equal rounded distances may change the first match.
+    if (fmaxf(fabsf(lo), fabsf(hi)) > 4096.0f) {
+        return nvfp4_block_index(lo, d) | (nvfp4_block_index(hi, d) << 4);
+    }
+    return nvfp4_midpoint_count(lo, d) | (nvfp4_midpoint_count(hi, d) << 4);
+}
+
 static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
     constexpr int half_sub = QK_NVFP4_SUB/2;
     const int lane = threadIdx.x % NVFP4_BLOCK_THREADS;
@@ -206,7 +225,7 @@ static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, bl
     if (j == 0) {
         y->d[sub] = scale;
     }
-    y->qs[lane] = nvfp4_block_index(lo, d) | (nvfp4_block_index(hi, d) << 4);
+    y->qs[lane] = nvfp4_block_pair(lo, hi, d);
 }
 
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {

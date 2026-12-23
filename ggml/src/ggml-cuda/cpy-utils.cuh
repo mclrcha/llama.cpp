@@ -2,6 +2,7 @@
 
 #include "ggml-common.h"
 #include "convert.cuh"
+#include "common-reduce.cuh"
 
 static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val, float x) {
     if (x <= val[0]) return 0;
@@ -151,6 +152,61 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
         const float x0 = x[j]*id;
         y->qs[j] = roundf(x0);
     }
+}
+
+// SET_ROWS and CPY store persistent NVFP4 blocks, without the per-tensor
+// activation scale used by MMQ. Match ggml_fp32_to_ue4m3 in ggml-impl.h:
+// half-way values round up, subnormal carry is clamped, exponent 15 saturates.
+static __device__ __forceinline__ uint8_t nvfp4_block_scale(float amax) {
+#if defined(__CUDA_ARCH__)
+    const float x = __fdiv_rn(amax, 6.0f);
+#else
+    const float x = amax / 6.0f;
+#endif
+    if (x < 0x1p-6f) {
+        return min(7, int(x*512.0f + 0.5f));
+    }
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    const uint32_t rounded = ((bits + (1u << 19)) >> 20) - (120u << 3);
+    return rounded >= (15u << 3) ? 0x7e : rounded;
+}
+
+// Search magnitudes in ascending order, preserving the first index at
+// ties (including the positive code for zero) like best_index_mxfp4.
+static __device__ __forceinline__ uint8_t nvfp4_block_index(float x, float d) {
+    const float ax = fabsf(x);
+    float best = ax;
+    int index = 0;
+#pragma unroll
+    for (int j = 1; j < 8; ++j) {
+        const float err = fabsf(kvalues_mxfp4[j]*d - ax);
+        if (err < best) {
+            best = err;
+            index = j;
+        }
+    }
+    return index | ((x < 0.0f && index != 0) ? 8 : 0);
+}
+
+// A group of 32 threads writes a block. Each group of 8 lanes quantizes
+// one sub-block, pairing positions j and j + 8 into a byte.
+static constexpr int NVFP4_BLOCK_THREADS = QK_NVFP4/2;
+
+static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+    constexpr int half_sub = QK_NVFP4_SUB/2;
+    const int lane = threadIdx.x % NVFP4_BLOCK_THREADS;
+    const int sub = lane / half_sub;
+    const int j = lane % half_sub;
+    const float lo = x[sub*QK_NVFP4_SUB + j];
+    const float hi = x[sub*QK_NVFP4_SUB + j + half_sub];
+    const float amax = warp_reduce_max<half_sub>(fmaxf(0.0f, fmaxf(fabsf(lo), fabsf(hi))));
+    const uint8_t scale = nvfp4_block_scale(amax);
+    const float d = ggml_cuda_ue4m3_to_fp32(scale);
+    if (j == 0) {
+        y->d[sub] = scale;
+    }
+    y->qs[lane] = nvfp4_block_index(lo, d) | (nvfp4_block_index(hi, d) << 4);
 }
 
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {

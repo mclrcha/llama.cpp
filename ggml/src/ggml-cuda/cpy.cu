@@ -124,12 +124,28 @@ static __device__ void cpy_blck_q_f32(const char * cxi, char * cdsti) {
     }
 }
 
-template <cpy_kernel_t cpy_blck, int qk>
+static __device__ void cpy_blck_f32_nvfp4(const char * src, char * dst) {
+    quantize_f32_nvfp4_block((const float *) src, (block_nvfp4 *) dst);
+}
+
+static __device__ void cpy_blck_nvfp4_f32(const char * src, char * dst) {
+    constexpr int half_sub = QK_NVFP4_SUB/2;
+    const int lane = threadIdx.x % NVFP4_BLOCK_THREADS;
+    const int sub = lane / half_sub;
+    const int j = sub*QK_NVFP4_SUB + lane % half_sub;
+    const block_nvfp4 * x = (const block_nvfp4 *) src;
+    const uint8_t q = x->qs[lane];
+    const float d = ggml_cuda_ue4m3_to_fp32(x->d[sub]);
+    ((float *) dst)[j]            = d*kvalues_mxfp4[q & 0x0f];
+    ((float *) dst)[j + half_sub] = d*kvalues_mxfp4[q >> 4];
+}
+
+template <cpy_kernel_t cpy_blck, int qk, int lanes = 1>
 static __global__ void cpy_f32_q(const char * cx, char * cdst, const int64_t ne,
                                  const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
                                  const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11,
                                  const int64_t nb12, const int64_t nb13) {
-    const int64_t i = ((int64_t)blockDim.x*blockIdx.x + threadIdx.x)*qk;
+    const int64_t i = ((int64_t)blockDim.x*blockIdx.x + threadIdx.x)/lanes*qk;
 
     if (i >= ne) {
         return;
@@ -151,12 +167,12 @@ static __global__ void cpy_f32_q(const char * cx, char * cdst, const int64_t ne,
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
-template <cpy_kernel_t cpy_blck, int qk>
+template <cpy_kernel_t cpy_blck, int qk, int lanes = 1>
 static __global__ void cpy_q_f32(const char * cx, char * cdst, const int64_t ne,
                                  const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
                                  const int64_t nb03, const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t nb10, const int64_t nb11,
                                  const int64_t nb12, const int64_t nb13) {
-    const int64_t i = ((int64_t)blockDim.x*blockIdx.x + threadIdx.x)*qk;
+    const int64_t i = ((int64_t)blockDim.x*blockIdx.x + threadIdx.x)/lanes*qk;
 
     if (i >= ne) {
         return;
@@ -428,6 +444,16 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     return spitch >= width && dpitch >= width;
 }
 
+bool ggml_cuda_cpy_nvfp4_supported(const ggml_tensor * src, const ggml_tensor * dst) {
+    // K shifts reshape the F32 data into heads. Only a contiguous reshape
+    // can span rows. The packed operand always needs intact 64-value blocks.
+    const ggml_tensor * f32 = src->type == GGML_TYPE_F32 ? src : dst;
+    const ggml_tensor * q   = src->type == GGML_TYPE_NVFP4 ? src : dst;
+    return q->type == GGML_TYPE_NVFP4 && f32->type == GGML_TYPE_F32 &&
+            q->op != GGML_OP_TRANSPOSE && q->nb[0] == sizeof(block_nvfp4) && q->ne[0] % QK_NVFP4 == 0 &&
+            (ggml_is_contiguous(f32) || (ggml_is_contiguous_rows(f32) && f32->ne[0] % QK_NVFP4 == 0));
+}
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
@@ -537,6 +563,19 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         } else {
             ggml_cpy_scalar_cuda<float, half>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        }
+    } else if ((src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_NVFP4) ||
+               (src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32)) {
+        GGML_ASSERT(ggml_cuda_cpy_nvfp4_supported(src0, src1));
+        static_assert(CUDA_CPY_BLOCK_SIZE % NVFP4_BLOCK_THREADS == 0);
+        const int64_t blocks = (ne/QK_NVFP4*NVFP4_BLOCK_THREADS + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+        GGML_ASSERT(blocks <= INT_MAX);
+        if (src0->type == GGML_TYPE_F32) {
+            cpy_f32_q<cpy_blck_f32_nvfp4, QK_NVFP4, NVFP4_BLOCK_THREADS><<<blocks, CUDA_CPY_BLOCK_SIZE, 0, main_stream>>>(
+                src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
+        } else {
+            cpy_q_f32<cpy_blck_nvfp4_f32, QK_NVFP4, NVFP4_BLOCK_THREADS><<<blocks, CUDA_CPY_BLOCK_SIZE, 0, main_stream>>>(
+                src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
         }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q8_0) {
         ggml_cpy_f32_q8_0_cuda

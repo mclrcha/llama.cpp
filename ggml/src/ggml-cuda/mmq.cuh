@@ -847,6 +847,38 @@ static __global__ void mmq_fixup_dense_128(
     }
 }
 
+// A narrow dense projection can split one output tile among several
+// Stream-K blocks. The last contributor wrote dst. Read preceding tails
+// in descending block order, as in mul_mat_q_stream_k_fixup.
+static __global__ void mmq_fixup_narrow_128(
+        float4 * __restrict__ dst, const float4 * __restrict__ tmp, int stride,
+        int nblocks, int bias, uint3 ntiles, uint3 ntj) {
+    const int t = blockIdx.x;
+    // Block b starts at floor(b*work/nblocks). Inverting that
+    // partition at the first and last chunk of tile t gives the
+    // contributors below, with bias = floor((nblocks-1)/chunks).
+    const int first = fastdiv(t*nblocks + bias, ntiles);
+    const int last  = fastdiv((t + 1)*nblocks - 1, ntiles);
+    if (first == last) {
+        return;
+    }
+    const uint2 ij = fast_div_modulo(t, ntj);
+    const int i = threadIdx.x % 32;
+    const int j = blockIdx.y*8 + threadIdx.x/32;
+    dst += int64_t(ij.y*128 + j)*stride + ij.x*32 + i;
+    tmp += j*32 + i;
+    float4 sum = make_float4(0, 0, 0, 0);
+    for (int b = last-1; b >= first; --b) {
+        const float4 y = tmp[b*128*32];
+        sum.x += y.x;
+        sum.y += y.y;
+        sum.z += y.z;
+        sum.w += y.w;
+    }
+    const float4 x = *dst;
+    *dst = make_float4(x.x + sum.x, x.y + sum.y, x.z + sum.z, x.w + sum.w);
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -999,10 +1031,16 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         if (cc == GGML_CUDA_CC_BLACKWELL && config.I == 128 && !args.ids_dst && ntzw == 1 &&
                 args.type_dst == GGML_TYPE_F32 && args.ncols_dst % J == 0 && args.nrows_x % config.I == 0 &&
                 args.ncols_x % config.K_vram == 0 && args.nrows_dst % 4 == 0 && uintptr_t(args.dst) % 16 == 0 &&
-                ntiles_dst >= nblocks_stream_k && iter_order == MMQ_ITER_ORDER_IWZJ) {
-            mmq_fixup_dense_128<<<dim3(nblocks_stream_k, 4), 256, 0, stream>>>(
-                (float4 *) args.dst, (const float4 *) tmp_fixup.ptr, args.nrows_dst/4, nwork,
-                init_fastdiv_values(k_chunks), ntj_fd);
+                iter_order == MMQ_ITER_ORDER_IWZJ) {
+            if (ntiles_dst < nblocks_stream_k) {
+                mmq_fixup_narrow_128<<<dim3(ntiles_dst, 16), 256, 0, stream>>>(
+                    (float4 *) args.dst, (const float4 *) tmp_fixup.ptr, args.nrows_dst/4, nblocks_stream_k,
+                    (nblocks_stream_k - 1)/k_chunks, init_fastdiv_values(ntiles_dst), ntj_fd);
+            } else {
+                mmq_fixup_dense_128<<<dim3(nblocks_stream_k, 4), 256, 0, stream>>>(
+                    (float4 *) args.dst, (const float4 *) tmp_fixup.ptr, args.nrows_dst/4, nwork,
+                    init_fastdiv_values(k_chunks), ntj_fd);
+            }
             return;
         }
     }

@@ -158,6 +158,14 @@ int main(int argc, char ** argv) {
             check(backend, n, 2, false, true, k, prefill);
         }
     }
+    // Narrow K/V projections. Several Stream-K blocks contribute to one
+    // output tile, with a different number of contributors per tile.
+    for (bool fp4 : { false, true }) {
+        for (int n : { 128, 384, 512, 768, 1024, 2048 }) {
+            check(backend, n, 2, false, fp4, 6656, prefill);
+        }
+        check(backend, 2048, 2, false, fp4, 19968, prefill);
+    }
     // Full 128-column tiles with more than 170 output tiles on the RTX 5090.
     // The second pair straddles the one-tile-per-block Stream-K threshold.
     constexpr int wide[] = { 4096, 6656 };

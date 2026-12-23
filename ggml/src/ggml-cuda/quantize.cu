@@ -344,7 +344,7 @@ static __device__ __forceinline__ uint8_t quantize_nvfp4_subblock(
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <typename src_t, bool scatter, bool use_aligned_float8, int threads = CUDA_QUANTIZE_BLOCK_SIZE_MMQ>
+template <typename src_t, bool scatter, bool use_aligned_float8, int threads = CUDA_QUANTIZE_BLOCK_SIZE_MMQ, int cached_subblocks = 0>
 static __global__ void quantize_mmq_nvfp4(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -362,8 +362,24 @@ static __global__ void quantize_mmq_nvfp4(
     }
     const src_t * __restrict__  x_row = x + base_idx;
 
+    // Dense complete rows have a fixed number of 16-value sub-blocks per thread.
+    // Reuse the values read for the row maximum after the block reduction.
+    static_assert(!cached_subblocks || (use_aligned_float8 && !scatter && QK_NVFP4_SUB == 16));
+    float8 input[cached_subblocks ? 2*cached_subblocks : 2];
     float amax = 0.0f;
-    if constexpr (use_aligned_float8) {
+    if constexpr (cached_subblocks) {
+#pragma unroll
+        for (int t = 0; t < 2*cached_subblocks; ++t) {
+            const int sb = threadIdx.x + (t/2)*threads;
+            const float8 v = quantize_load8(x_row + sb*QK_NVFP4_SUB + (t%2)*8);
+            input[t] = v;
+            const float a = fmaxf(fabsf(v.x), fabsf(v.y));
+            const float b = fmaxf(fabsf(v.z), fabsf(v.w));
+            const float c = fmaxf(fabsf(v.p), fabsf(v.q));
+            const float d = fmaxf(fabsf(v.r), fabsf(v.s));
+            amax = fmaxf(amax, fmaxf(fmaxf(a, b), fmaxf(c, d)));
+        }
+    } else if constexpr (use_aligned_float8) {
         for (int64_t i0 = 8 * threadIdx.x; i0 < ne00; i0 += 8 * blockDim.x) {
             const float8 v = quantize_load8(x_row + i0);
             amax = fmaxf(amax, fabsf(v.x));
@@ -414,7 +430,7 @@ static __global__ void quantize_mmq_nvfp4(
     block_fp4_mmq * y = (block_fp4_mmq *) vy;
     const int64_t n_subblocks = (ne0 + QK_NVFP4_SUB - 1) / QK_NVFP4_SUB;
 
-    for (int64_t isb = threadIdx.x; isb < n_subblocks; isb += blockDim.x) {
+    auto emit = [&](int64_t isb, int t) {
         const int64_t i0_base = isb * QK_NVFP4_SUB;
         const int64_t k_block = i0_base / QK_FP4_MMQ;
         const int sub = (i0_base % QK_FP4_MMQ) / QK_NVFP4_SUB;
@@ -424,8 +440,14 @@ static __global__ void quantize_mmq_nvfp4(
         float vals[QK_NVFP4_SUB];
         if constexpr (use_aligned_float8) {
             const src_t * x_base = x_row + i0_base;
-            const float8 v0 = i0_base +  7 < ne00 ? quantize_load8(x_base)     : float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            const float8 v1 = i0_base + 15 < ne00 ? quantize_load8(x_base + 8) : float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float8 v0, v1;
+            if constexpr (cached_subblocks) {
+                v0 = input[2*t];
+                v1 = input[2*t + 1];
+            } else {
+                v0 = i0_base +  7 < ne00 ? quantize_load8(x_base)     : float8{};
+                v1 = i0_base + 15 < ne00 ? quantize_load8(x_base + 8) : float8{};
+            }
             vals[0] = v0.x; vals[1] = v0.y; vals[2] = v0.z; vals[3] = v0.w;
             vals[4] = v0.p; vals[5] = v0.q; vals[6] = v0.r; vals[7] = v0.s;
             vals[8] = v1.x; vals[9] = v1.y; vals[10] = v1.z; vals[11] = v1.w;
@@ -459,6 +481,16 @@ static __global__ void quantize_mmq_nvfp4(
             yqs[2 * sub + 0] = q0;
             yqs[2 * sub + 1] = q1;
             reinterpret_cast<uint8_t *>(yb->d4)[sub] = fp8_code;
+        }
+    };
+    if constexpr (cached_subblocks) {
+#pragma unroll
+        for (int t = 0; t < cached_subblocks; ++t) {
+            emit(threadIdx.x + t*threads, t);
+        }
+    } else {
+        for (int64_t isb = threadIdx.x; isb < n_subblocks; isb += blockDim.x) {
+            emit(isb, 0);
         }
     }
 #else
@@ -1453,8 +1485,16 @@ static void quantize_mmq_fp4_cuda(
             // dense hidden and intermediate rows. No partial warps or tail pass.
             if (ne00 == ne0 && (ne00 == 6656 || ne00 == 19968)) {
                 constexpr int threads = 6656/QK_NVFP4_SUB;
-                quantize_mmq_nvfp4<src_t, false, true, threads><<<num_blocks, threads, 0, stream>>>(
-                    x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+                if (ne00 == 6656) {
+                    quantize_mmq_nvfp4<src_t, false, true, threads><<<num_blocks, threads, 0, stream>>>(
+                        x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+                } else {
+                    // Each thread owns three complete sub-blocks of the FFN
+                    // down projection. Keep those values through the reduction.
+                    static_assert(3*threads*QK_NVFP4_SUB == 19968);
+                    quantize_mmq_nvfp4<src_t, false, true, threads, 3><<<num_blocks, threads, 0, stream>>>(
+                        x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+                }
                 return;
             }
             constexpr int threads = 256;

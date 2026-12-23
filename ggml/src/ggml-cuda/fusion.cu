@@ -2848,7 +2848,7 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
     return src1;
 }
 
-const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type, bool few) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
     }
@@ -2862,7 +2862,8 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 
     // written in the current graph_compute call, for all rows of src1
     if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
-            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FEW) != int(few)) {
         return nullptr;
     }
 

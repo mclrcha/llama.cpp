@@ -4,6 +4,9 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
+#include "fusion.cuh"
+#include "common-arch.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -117,13 +120,14 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
 template <typename T_convert>
 struct rms_norm_convert_dst {
     T_convert * data           = nullptr;
+    bool        few            = false;
     int64_t     stride_row     = 0;
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
 };
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
-// T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
+// T_convert block_q8_1: also write Q8_1 rows in the MMVQ or NVFP4 few-column layout.
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
@@ -258,6 +262,32 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
                         amax = warp_reduce_max<8>(amax);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
+                        if constexpr (block_size == 1024 && vpt == 2 && std::is_same_v<T, float>) {
+                            if (convert.few) {
+                                // Match quantize_mmq_few_store exactly, including reciprocal rounding.
+                                const float inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+                                const char4 q = make_char4(roundf(v.x*inv), roundf(v.y*inv), roundf(v.z*inv), roundf(v.w*inv));
+                                int packed;
+                                memcpy(&packed, &q, sizeof(packed));
+                                // Four lanes transpose 16 contiguous bytes into NVFP4 nibble order.
+                                const int t = i % 4;
+                                const int lo = ggml_cuda_shfl(packed, t/2, 4);
+                                const int hi = ggml_cuda_shfl(packed, t/2 + 2, 4);
+                                if (valid) {
+                                    const int sub = i/8 % 8;
+                                    int4 * yg = (int4 *) convert.data + (i/64)*MMQ_FEW_Q8_1_INT4;
+                                    int4 * qs = yg + (sub/2)*WARP_SIZE + 4*row + t;
+                                    ((int *) qs)[2*(sub % 2) + (i/4) % 2] = __byte_perm(lo, hi, t%2 ? 0x7362 : 0x5140);
+                                    if (i % 8 == 0) {
+                                        int4 * ds = yg + 4*WARP_SIZE + 4*(row/2) + sub/2;
+                                        ((float *) ds)[2*(sub % 2) + row % 2] = amax == 0.0f ? 0.0f : 1.0f/inv;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+#endif
                         const float d = amax / 127.0f;
                         const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
                         const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
@@ -602,6 +632,10 @@ static bool rms_norm_f32_dispatch(
             RMS_NORM_LAUNCH(512,  1, true);
         } else if (n4 <= 1024) {
             RMS_NORM_LAUNCH(1024, 1, true);
+        } else if (convert.few) {
+            // Keep the 1024-thread reduction tree. Two vectors already cover
+            // the entire row, including the lanes used to write the Q8 scales.
+            RMS_NORM_LAUNCH(1024, 2, true);
         } else {
             RMS_NORM_LAUNCH(1024, 4, true);
         }
@@ -996,6 +1030,14 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
         convert.stride_channel = convert.stride_row*ne01;
         convert.stride_sample  = convert.stride_channel*ne02;
+        // A full group of eight rows fits exactly in the existing scratch.
+        // Leave batches with padding, views and other architectures on MMVQ.
+#if defined(__CUDA_ARCH_LIST__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        static const bool few_enabled = ggml_cuda_env_flag("GGML_CUDA_NVFP4_FUSED_RMS");
+        convert.few = few_enabled && mul_tensor->type == GGML_TYPE_F32 && ne00 == 6656 && ne01 == MMQ_FEW_NCOLS &&
+            ne02 == 1 && ne03 == 1 && ne00 % MATRIX_ROW_PADDING == 0 &&
+            ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ctx.device].cc) == GGML_CUDA_CC_BLACKWELL;
+#endif
 
         if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
@@ -1011,6 +1053,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                                       eps, stream, convert);
             });
             if (written) {
+                ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_FEW, int(convert.few));
                 ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
                 return;
             }

@@ -35,5 +35,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 // [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
+// Separate the MMVQ layout from the few-column MMA fragments. Both have
+// Q8_1 storage size, but their scales and byte order are different.
+constexpr int GGML_CUDA_CONVERT_PARAM_FEW = GGML_CUDA_CONVERT_PARAM_TYPE + 1;
+
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
-const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type, bool few = false);

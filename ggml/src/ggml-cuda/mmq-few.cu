@@ -1579,6 +1579,14 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         return;
     }
 
+    if (!ids && src0->type == GGML_TYPE_NVFP4 && ne11 == MMQ_FEW_NCOLS && ne12 == 1 && ne13 == 1) {
+        const auto * packed = (const int4 *) ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1, true);
+        if (packed) {
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_NVFP4>(src0, src1, dst, packed, nullptr, x_scale_d, nullptr, 0, ncg, stream);
+            return;
+        }
+    }
+
     ggml_cuda_pool_alloc<int>  pairs(ctx.pool());
     ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
     int npairs_max = 0;
@@ -1852,18 +1860,24 @@ bool ggml_cuda_try_mmq_few_shared(ggml_backend_cuda_context & ctx, ggml_tensor *
 
     const int ncg = mmq_few_ncg(y->ne[1]);
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_pool_alloc<int4> q(ctx.pool(), y->ne[0]/QK_K*ncg*MMQ_FEW_Q8_1_INT4);
-    quantize_mmq_few_q8_1_cuda(y->data, y->type, q.get(), mmq_few_ds_layout(GGML_TYPE_NVFP4), true,
-        y->ne[0], y->nb[1]/y->nb[0], y->nb[2]/y->nb[0], y->nb[3]/y->nb[0], y->ne[1], 1, 1, stream);
+    const int4 * packed = y->ne[1] == MMQ_FEW_NCOLS && y->ne[2] == 1 && y->ne[3] == 1 ?
+        (const int4 *) ggml_cuda_convert_lookup(ctx, y, GGML_TYPE_Q8_1, true) : nullptr;
+    ggml_cuda_pool_alloc<int4> q(ctx.pool());
+    if (!packed) {
+        q.alloc(y->ne[0]/QK_K*ncg*MMQ_FEW_Q8_1_INT4);
+        quantize_mmq_few_q8_1_cuda(y->data, y->type, q.get(), mmq_few_ds_layout(GGML_TYPE_NVFP4), true,
+            y->ne[0], y->nb[1]/y->nb[0], y->nb[2]/y->nb[0], y->nb[3]/y->nb[0], y->ne[1], 1, 1, stream);
+        packed = q.get();
+    }
     if (ncg == 1 && count >= 3 && count <= GGML_CUDA_MMQ_MAX_SHARED &&
-            launch_mmq_few_projections(nodes, count, q.get(), stream)) {
+            launch_mmq_few_projections(nodes, count, packed, stream)) {
         return true;
     }
     for (int j = 0; j < count; ++j) {
         ggml_tensor * out = nodes[j];
         const ggml_tensor * scale = ggml_get_src_scale(out, 0);
         const float * scale_d = scale ? (const float *) scale->data : nullptr;
-        launch_mul_mat_q_few_switch_ncg<GGML_TYPE_NVFP4>(out->src[0], y, out, q.get(), nullptr,
+        launch_mul_mat_q_few_switch_ncg<GGML_TYPE_NVFP4>(out->src[0], y, out, packed, nullptr,
             scale_d, nullptr, 0, ncg, stream);
     }
     return true;

@@ -4,6 +4,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
+#include "common-float.cuh"
 #include "common-math.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
@@ -431,11 +432,40 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     }
 }
 
+// One aligned group of eight values. Byte j stores values j and j + 8
+// of the same 16-value sub-block, with a single UE4M3 scale.
+static __device__ __forceinline__ void dequantize_KV_nvfp4(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+#ifdef FP16_AVAILABLE
+    const block_nvfp4 & block = ((const block_nvfp4 *) vx)[i0 / QK_NVFP4];
+    const int sub   = (i0 % QK_NVFP4) / QK_NVFP4_SUB;
+    const int shift = (i0 % QK_NVFP4_SUB) / 8 * 4;
+    const float d = ggml_cuda_ue4m3_to_fp32(block.d[sub]);
+    uint32_t qs[2];
+    ggml_cuda_memcpy_1<8, 4>(qs, block.qs + sub*8);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t pair = qs[j/2] >> (16*(j%2) + shift);
+#if defined(BLACKWELL_MMA_AVAILABLE) && CUDART_VERSION >= 12080
+        // The integer lookup table represents twice the native E2M1 value.
+        const uint8_t q = (pair & 0x0f) | ((pair >> 4) & 0xf0);
+        const half2 v = static_cast<half2>(__nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1));
+        ((half2 *) dst)[j] = v * __float2half2_rn(2.0f*d);
+#else
+        const half2 v = make_half2(kvalues_mxfp4[pair & 0x0f], kvalues_mxfp4[(pair >> 8) & 0x0f]);
+        ((half2 *) dst)[j] = v * __float2half2_rn(d);
+#endif
+    }
+#else
+    GGML_UNUSED_VARS(vx, dst, i0);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call.
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
-          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
+          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV, bool use_swizzle = false>
 struct flash_attn_load_tile_dequant {
     static __device__ __forceinline__ void load(
             const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -491,13 +521,23 @@ struct flash_attn_load_tile_dequant {
                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
                         }
                     }
-                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+                    if constexpr (use_swizzle) {
+                        ggml_cuda_memcpy_1<cpy_nb>(ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i), tmp);
+                    } else {
+                        ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+                    }
                 }
             }
         };
         ggml_cuda_unroll<7>{}(load_step);
     }
 };
+
+// MMA can pipeline mask copies with these synchronous K/V loads. Both
+// paths synchronize the CTA before reading the dequantized shared tile.
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, false, KV_indirection, use_swizzle, block_nvfp4, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_nvfp4, half2, 8, dequantize_KV_nvfp4, use_swizzle> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
@@ -541,6 +581,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return block_q4_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
+    } else if constexpr (type == GGML_TYPE_NVFP4) {
+        return block_nvfp4{};
     } else {
         static_assert(type == -1, "bad type");
     }

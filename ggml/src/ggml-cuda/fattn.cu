@@ -754,9 +754,33 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+// In a dense prefill hundreds of query tiles read the same K/V blocks.
+// Convert only the current layer once into the existing per-op workspace.
+// During decode and for strided/gathered caches, unpack inside the MMA tile.
+static bool ggml_cuda_fattn_nvfp4_direct(const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    return K->type == GGML_TYPE_NVFP4 && V->type == GGML_TYPE_NVFP4 &&
+            (Q->ne[1] < 128 || dst->src[5] != nullptr || !ggml_are_same_stride(K, V) ||
+             !ggml_is_contiguously_allocated(K) || !ggml_is_contiguously_allocated(V));
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_fattn_nvfp4_direct(dst)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 8, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4>(ctx, dst);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 1, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4>(ctx, dst);
+        }
+        return;
+    }
+#endif
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -1003,6 +1027,27 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_NONE;
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // The paired NVFP4 path is specialized for 128-wide heads.
+    if (K->type == GGML_TYPE_NVFP4 && V->type == GGML_TYPE_NVFP4) {
+        auto address = [](const ggml_tensor * t) { return t->data ? uintptr_t(t->data) : t->view_offs; };
+        if (!turing_mma_available(cc) || K->ne[0] != 128 || !ggml_are_same_shape(K, V) ||
+                Q->type != GGML_TYPE_F32 || address(Q) % 16 != 0 || ggml_flash_attn_ext_has_bias(dst) ||
+                (mask && (mask->ne[0] < n_kv || mask->ne[1] < Q->ne[1] || address(mask) % 16 != 0)) ||
+                (kv_rows && (!mask || mask->ne[2] != 1))) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        for (const ggml_tensor * t : {K, V}) {
+            if (t->nb[0] != sizeof(block_nvfp4) || address(t) % 4 != 0 ||
+                    t->nb[1] % sizeof(block_nvfp4) != 0 || t->nb[2] % sizeof(block_nvfp4) != 0 ||
+                    t->nb[3] % sizeof(block_nvfp4) != 0) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+        }
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+#endif
+
     if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
         return BEST_FATTN_KERNEL_NONE;
     }
@@ -1209,8 +1254,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            need_f16_K = !ggml_cuda_fattn_nvfp4_direct(dst);
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;

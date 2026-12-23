@@ -2578,14 +2578,20 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
     }
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
+    // K/V offsets in the inner loops are in half2 units for split heads.
+    // Quantized heads must fit in one tile so those offsets stay zero.
+    if constexpr (type_K == GGML_TYPE_NVFP4 || type_V == GGML_TYPE_NVFP4) {
+        GGML_ASSERT(nbatch_K2 == DKQ/2 && nbatch_V2 == DV/2);
+    }
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, type_K == GGML_TYPE_F16, type_V == GGML_TYPE_F16,
+         true, use_sparse, warp_size_host, async_kv_preload);
 }
 
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // the indexed bias variants exist for the head sizes the tile and vec kernels support with a bias
-    if constexpr (DKQ == 64 || DKQ == 128) {
+    if constexpr ((DKQ == 64 || DKQ == 128) && type_K != GGML_TYPE_NVFP4) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
             ggml_cuda_flash_attn_ext_mma_f16_case_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, true>(ctx, dst);
             return;

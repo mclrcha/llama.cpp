@@ -245,7 +245,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
-    extern __shared__ int data_mul_mat_q[];
+    extern __shared__ __align__(16) int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
     int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
 
@@ -265,6 +265,29 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
+    auto copy_y = [&](const int * by0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
+        if constexpr (type == GGML_TYPE_NVFP4 && J == 128 && !fallback) {
+            // The quantizer emits complete 144-byte blocks at aligned addresses.
+            static_assert(sz % 4 == 0 && J*MMQ_TILE_Y_K % 4 == 0);
+#pragma unroll
+            for (int l0 = 0; l0 < J*MMQ_TILE_Y_K/4; l0 += nwarps*warp_size) {
+                const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                if (l < J*MMQ_TILE_Y_K/4) {
+                    reinterpret_cast<int4 *>(tile_y)[l] = reinterpret_cast<const int4 *>(by0)[l];
+                }
+            }
+        } else
+#endif
+        {
+#pragma unroll
+            for (int l0 = 0; l0 < J*MMQ_TILE_Y_K; l0 += nwarps*warp_size) {
+                const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                tile_y[l] = by0[l];
+            }
+        }
+    };
+
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
         // A CTA has two threads per row here. Request both sectors of the next native weight block.
@@ -280,12 +303,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
+            copy_y(by0);
         }
 
         __syncthreads();
@@ -296,12 +314,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         {
             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
+            copy_y(by0);
         }
 
         __syncthreads();
@@ -809,6 +822,31 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 }
 
+// When every Stream-K block covers at least one full tile worth of K
+// iterations, a split tile has exactly two contributors. The previous
+// block wrote its tail to tmp, this one completed the tile in dst.
+static __global__ void mmq_fixup_dense_128(
+        float4 * __restrict__ dst, const float4 * __restrict__ tmp, int stride,
+        int work, uint3 chunks, uint3 ntj) {
+    const int first = int64_t(blockIdx.x)*work/gridDim.x;
+    const uint2 tile = fast_div_modulo(first, chunks);
+    if (tile.y == 0) {
+        return;
+    }
+    const uint2 ij = fast_div_modulo(tile.x, ntj);
+    const int i = threadIdx.x % 32;
+    const int j = blockIdx.y*32 + threadIdx.x/32;
+    dst += int64_t(ij.y*128 + j)*stride + ij.x*32 + i;
+    tmp += (blockIdx.x - 1)*128*32 + j*32 + i;
+#pragma unroll
+    for (int c = 0; c < 32; c += 8) {
+        const float4 x = dst[int64_t(c)*stride];
+        const float4 y = tmp[c*32];
+        dst[int64_t(c)*stride] = make_float4(x.x + (0.0f + y.x), x.y + (0.0f + y.y),
+                                    x.z + (0.0f + y.z), x.w + (0.0f + y.w));
+    }
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -957,6 +995,17 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     }
 
     CUDA_CHECK(cudaGetLastError());
+    if constexpr (type == GGML_TYPE_NVFP4 && J == 128 && !fallback && !has_fusion) {
+        if (cc == GGML_CUDA_CC_BLACKWELL && config.I == 128 && !args.ids_dst && ntzw == 1 &&
+                args.type_dst == GGML_TYPE_F32 && args.ncols_dst % J == 0 && args.nrows_x % config.I == 0 &&
+                args.ncols_x % config.K_vram == 0 && args.nrows_dst % 4 == 0 && uintptr_t(args.dst) % 16 == 0 &&
+                ntiles_dst >= nblocks_stream_k && iter_order == MMQ_ITER_ORDER_IWZJ) {
+            mmq_fixup_dense_128<<<dim3(nblocks_stream_k, 4), 256, 0, stream>>>(
+                (float4 *) args.dst, (const float4 *) tmp_fixup.ptr, args.nrows_dst/4, nwork,
+                init_fastdiv_values(k_chunks), ntj_fd);
+            return;
+        }
+    }
     switch (args.type_dst) {
         case GGML_TYPE_F32:
             mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, GGML_TYPE_F32><<<block_nums_fixup, block_dims_fixup, 0, stream>>>

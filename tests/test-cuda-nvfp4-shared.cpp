@@ -14,7 +14,7 @@ static FILE * dump = nullptr;
 // Compare a graph of adjacent projections with separate submissions of the
 // very same nodes. Different widths and scales catch stale per-weight values.
 static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4 = false,
-                  int k = 2560, const int * rows = nullptr) {
+                  int k = 2560, const int * rows = nullptr, bool norm = false) {
     constexpr int defaults[] = { 512, 128, 256, 384 };
     if (!rows) {
         rows = defaults;
@@ -23,6 +23,11 @@ static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4
     GGML_ASSERT(ctx);
     auto * graph = ggml_new_graph_custom(ctx, 64, false);
     auto * y = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    auto * raw = y;
+    auto * w = norm ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k) : nullptr;
+    if (norm) {
+        y = ggml_mul(ctx, ggml_rms_norm(ctx, raw, 1e-5f), w);
+    }
     auto * z = mixed ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n) : y;
     ggml_tensor * outputs[4] = {};
     ggml_tensor * scales[4] = {};
@@ -51,7 +56,12 @@ static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4
         auto vals = random_values(ggml_nelements(input));
         ggml_backend_tensor_set(input, vals.data(), 0, ggml_nbytes(input));
     };
-    fill(y);
+    fill(raw);
+    if (norm) {
+        fill(w);
+        // Include one all-zero row to exercise the zero-scale branch.
+        ggml_backend_tensor_memset(raw, 0, 0, k*sizeof(float));
+    }
     if (z != y) {
         fill(z);
     }
@@ -75,7 +85,20 @@ static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4
         ggml_backend_tensor_memset(out, 0, 0, ggml_nbytes(out));
     }
 
-    GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_t cpu = nullptr;
+    ggml_backend_sched_t sched = nullptr;
+    if (norm) {
+        // Only the scheduler reserves the fused conversion scratch. Compare
+        // against the direct submissions above, which quantize separately.
+        cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        GGML_ASSERT(cpu);
+        ggml_backend_t backends[] = { backend, cpu };
+        sched = ggml_backend_sched_new(backends, nullptr, 2, 256, false, true);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+    } else {
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    }
     for (int j = 0; j < count; ++j) {
         auto * out = outputs[j];
         std::vector<float> result(ggml_nelements(out));
@@ -90,6 +113,10 @@ static void check(ggml_backend_t backend, int n, int count, bool mixed, bool fp4
         if (dump) {
             GGML_ASSERT(std::fwrite(result.data(), sizeof(float), result.size(), dump) == result.size());
         }
+    }
+    if (sched) {
+        ggml_backend_sched_free(sched);
+        ggml_backend_free(cpu);
     }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
@@ -131,6 +158,22 @@ int main(int argc, char ** argv) {
             check(backend, n, 2, false, true, k, prefill);
         }
     }
+    // Full 128-column tiles with more than 170 output tiles on the RTX 5090.
+    // The second pair straddles the one-tile-per-block Stream-K threshold.
+    constexpr int wide[] = { 4096, 6656 };
+    constexpr int edge_k[] = { 2304, 2816 };
+    for (bool fp4 : { false, true }) {
+        check(backend, 1024, 2, false, fp4, 6656, wide);
+        check(backend, 1024, 2, false, fp4, 6656, edge_k);
+    }
+    // Muse verification batch, adjacent batch sizes and both activation precisions.
+    for (int n : { 7, 8, 9 }) {
+        for (int count : { 1, 2, 4 }) {
+            check(backend, n, count, false, false, 6656, nullptr, true);
+        }
+    }
+    check(backend, 8, 2, false, true, 6656, nullptr, true);
+    check(backend, 8, 4, true, false, 6656, nullptr, true);
     if (dump) {
         GGML_ASSERT(std::fclose(dump) == 0);
     }

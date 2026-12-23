@@ -1449,6 +1449,14 @@ static void quantize_mmq_fp4_cuda(
         // Wide dense rows use more warps for the per-row maximum and the
         // independent 16-value conversions. No floating-point sums change.
         if (use_aligned_float8 && !ids && ne00 >= 6144 && ne1 >= 128 && ne2 == 1 && ne3 == 1 && std::is_same_v<src_t, float>) {
+            // Assign one or three complete sub-blocks per thread for Muse's
+            // dense hidden and intermediate rows. No partial warps or tail pass.
+            if (ne00 == ne0 && (ne00 == 6656 || ne00 == 19968)) {
+                constexpr int threads = 6656/QK_NVFP4_SUB;
+                quantize_mmq_nvfp4<src_t, false, true, threads><<<num_blocks, threads, 0, stream>>>(
+                    x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+                return;
+            }
             constexpr int threads = 256;
             quantize_mmq_nvfp4<src_t, false, true, threads><<<num_blocks, threads, 0, stream>>>(
                 x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);

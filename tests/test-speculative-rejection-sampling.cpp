@@ -3,6 +3,7 @@
 #include "speculative.h"
 #include "speculative-dflash2-probs.h"
 #include "llama.h"
+#include "ggml-cpp.h"
 #include "common.h"
 #include "arg.h"
 #include "log.h"
@@ -337,6 +338,97 @@ static std::optional<parsed_args> parse_n_trials_arg(int argc, char ** argv, int
     return result;
 }
 
+// The standard rejection fixture has 128 tokens, below the SIMD threshold.
+// Use controlled logits so that the only token allowed by the grammar would
+// be discarded by an unconstrained top-k prefilter.
+static void test_top_k_grammar() {
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_WIN32)
+    if (!__builtin_cpu_supports("avx2")) {
+        return;
+    }
+    constexpr uint32_t n_vocab = 8192;
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_val_str(meta.get(), "general.architecture",                   "llama");
+    gguf_set_val_u32(meta.get(), "llama.vocab_size",                       n_vocab);
+    gguf_set_val_u32(meta.get(), "llama.context_length",                   64);
+    gguf_set_val_u32(meta.get(), "llama.embedding_length",                 64);
+    gguf_set_val_u32(meta.get(), "llama.feed_forward_length",              128);
+    gguf_set_val_u32(meta.get(), "llama.block_count",                      1);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count",             1);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count_kv",          1);
+    gguf_set_val_f32(meta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model",                   "test");
+    std::vector<std::string> tokens(n_vocab);
+    std::vector<const char *> ptrs(n_vocab);
+    for (uint32_t i = 0; i < n_vocab; ++i) {
+        tokens[i] = "tok_" + std::to_string(i);
+        ptrs[i] = tokens[i].c_str();
+    }
+    gguf_set_arr_str(meta.get(), "tokenizer.ggml.tokens", ptrs.data(), n_vocab);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devs[] = { nullptr };
+    mp.devices = devs;
+    auto zero = [](ggml_tensor * t, void *) { ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t)); };
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), zero, nullptr, mp));
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = 64;
+    cp.n_threads = cp.n_threads_batch = 1;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    const llama_tokens prompt = { 1 };
+    auto batch = common_batch_get_one(ctx.get(), prompt);
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    float * logits = llama_get_logits_ith(ctx.get(), -1);
+    GGML_ASSERT(logits);
+    std::fill_n(logits, n_vocab, 0.0f);
+    logits[42]   =  1.0f;
+    logits[8191] = -1.0f;
+
+    const char * prior = std::getenv("LAB_TOPK_CPU");
+    const std::string saved = prior ? prior : "";
+    const bool had_value = prior != nullptr;
+    GGML_ASSERT(setenv("LAB_TOPK_CPU", "1", 1) == 0);
+
+    // Observe the candidate count without changing top-k or the draw.
+    llama_sampler_i probe = {};
+    probe.apply = [](llama_sampler * smpl, llama_token_data_array * cur) {
+        static_cast<std::vector<size_t> *>(smpl->ctx)->push_back(cur->size);
+    };
+    for (bool lazy : { false, true }) {
+        for (bool first : { false, true }) {
+            common_params_sampling params;
+            params.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+            params.top_k = 1;
+            params.seed = 18;
+            params.grammar_lazy = lazy;
+            params.grammar = { COMMON_GRAMMAR_TYPE_USER, lazy ? "root ::= <[42]> <[8191]>" : "root ::= <[8191]>" };
+            if (lazy) {
+                params.grammar_triggers = {{ COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN, "", 42 }};
+            }
+            std::vector<size_t> sizes;
+            common_sampler_ptr smpl(common_sampler_init(model.get(), params));
+            auto * chain = common_sampler_get(smpl.get());
+            const int count = llama_sampler_chain_n(chain);
+            llama_sampler_chain_add(chain, llama_sampler_init(&probe, &sizes));
+            for (int i = 0; i < count; ++i) {
+                llama_sampler_chain_add(chain, llama_sampler_chain_remove(chain, 0));
+            }
+            if (lazy) {
+                GGML_ASSERT(common_sampler_sample(smpl.get(), ctx.get(), -1, first) == 42);
+                GGML_ASSERT(sizes.size() == 1 && (first ? sizes[0] == n_vocab : sizes[0] < n_vocab));
+                common_sampler_accept(smpl.get(), 42, true);
+                sizes.clear();
+            }
+            GGML_ASSERT(common_sampler_sample(smpl.get(), ctx.get(), -1, first) == 8191);
+            GGML_ASSERT(sizes.size() == (first ? 1u : 2u));
+            GGML_ASSERT(sizes.back() == n_vocab && (first || sizes.front() < n_vocab));
+        }
+    }
+    GGML_ASSERT((had_value ? setenv("LAB_TOPK_CPU", saved.c_str(), 1) : unsetenv("LAB_TOPK_CPU")) == 0);
+#endif
+}
+
 static void test_top_k_candidates() {
 #if defined(__x86_64__) && defined(__GNUC__)
     if (!__builtin_cpu_supports("avx2")) {
@@ -415,6 +507,7 @@ int main(int argc, char ** argv) {
     LOG("Using target model '%s'\n", params.model.path.c_str());
 
     llama_backend_init();
+    test_top_k_grammar();
 
     int result = test_speculative_rejection_sampling(params, parsed->n_trials, false);
     if (result == 0) {

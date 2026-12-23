@@ -105,6 +105,13 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 break;
             }
 
+            // While counting, only the token that exhausts the budget can
+            // trigger a forced end. The end matcher must still see every token.
+            if (ctx->state == REASONING_BUDGET_COUNTING && ctx->remaining > 1) {
+                --ctx->remaining;
+                break;
+            }
+
             bool utf8_complete = true;
             if (ctx->vocab != nullptr) {
                 const std::string piece = common_token_to_piece(ctx->vocab, token, false);

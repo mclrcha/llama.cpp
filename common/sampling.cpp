@@ -153,7 +153,7 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    void set_logits(struct llama_context * ctx, int idx, [[maybe_unused]] bool filter_before_top_k) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -179,7 +179,7 @@ struct common_sampler {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
 #if defined(__x86_64__) && defined(__GNUC__)
-            if (prefilter_rank && __builtin_cpu_supports("avx2") &&
+            if (filter_before_top_k && prefilter_rank && __builtin_cpu_supports("avx2") &&
                     common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
                     collect_top_k_candidates(logits, n_vocab, prefilter_rank, cur)) {
                 cur_p = { cur.data(), cur.size(), -1, false };
@@ -482,7 +482,7 @@ struct common_sampler * common_sampler_init(
     };
 
     const char * topk_env = std::getenv("LAB_TOPK_CPU");
-    if (topk_env && std::atoi(topk_env) != 0 && !grmr && !params.backend_sampling && params.mirostat == 0 &&
+    if (topk_env && std::atoi(topk_env) != 0 && !params.backend_sampling && params.mirostat == 0 &&
             params.n_probs == 0 && params.top_k > 0 && params.top_k <= 128 &&
             std::all_of(params.logit_bias.begin(), params.logit_bias.end(), [](const llama_logit_bias & b) { return b.bias == -INFINITY; })) {
         // With k+s scores from the prefix, at least k survive even if every suppression hits it.
@@ -713,7 +713,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // A grammar checked after the draw sees the same top-k distribution. When
+    // masking before top-k, even the lowest logit could be the only legal token.
+    const bool mask_first = grammar_first && grammar_should_apply(gsmpl);
+    gsmpl->set_logits(ctx, idx, !mask_first);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -740,7 +743,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
 
-    if (grammar_first && grammar_should_apply(gsmpl)) {
+    if (mask_first) {
         llama_sampler_apply(grmr, &cur_p);
     }
 
@@ -767,7 +770,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, false);
 
     llama_sampler_apply(rbudget,  &cur_p);
 

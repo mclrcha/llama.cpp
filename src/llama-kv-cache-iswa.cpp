@@ -99,8 +99,16 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
+    // The local window is small and read on every step. Keep its K/V and
+    // attention basis unchanged when compressing Muse's global cache.
+    const bool muse_nvfp4 = model.arch == LLM_ARCH_MUSE_GLIMMER &&
+            type_k == GGML_TYPE_NVFP4 && type_v == GGML_TYPE_NVFP4;
+    if (muse_nvfp4) {
+        LLAMA_LOG_INFO("%s: Muse KV cache uses NVFP4 for global layers and F16 for sliding-window layers\n", __func__);
+    }
+
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, muse_nvfp4 ? GGML_TYPE_F16 : type_k, muse_nvfp4 ? GGML_TYPE_F16 : type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }

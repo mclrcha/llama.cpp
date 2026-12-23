@@ -5035,6 +5035,21 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    if (params.type_k == GGML_TYPE_NVFP4 || params.type_v == GGML_TYPE_NVFP4) {
+        // This cache layout has a paired CUDA Flash Attention kernel for 128-wide heads.
+        if (params.type_k != params.type_v || model->arch != LLM_ARCH_MUSE_GLIMMER) {
+            LLAMA_LOG_ERROR("%s: NVFP4 KV cache requires Muse Glimmer with both K and V set to nvfp4\n", __func__);
+            return nullptr;
+        }
+        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+            if (!model->hparams.is_swa(il) &&
+                    (model->hparams.n_embd_head_k(il) != 128 || model->hparams.n_embd_head_v(il) != 128)) {
+                LLAMA_LOG_ERROR("%s: NVFP4 KV cache requires 128-wide global attention heads\n", __func__);
+                return nullptr;
+            }
+        }
+    }
+
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||

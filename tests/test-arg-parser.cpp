@@ -112,6 +112,21 @@ static void test_config_and_data_dirs() {
 static void test(void) {
     test_config_and_data_dirs();
 
+    assert(common_parse_kv_cache_type("nvfp4") == GGML_TYPE_NVFP4);
+    assert(common_parse_kv_cache_type("nvfp4x") == GGML_TYPE_COUNT);
+    {
+        common_params kv;
+        std::vector<std::string> args = { "test", "--cache-type-k", "nvfp4", "-ctv", "nvfp4",
+                                          "--spec-draft-type-k", "f16", "--spec-draft-type-v", "f16" };
+        std::vector<char *> argv;
+        for (auto & arg : args) {
+            argv.push_back(arg.data());
+        }
+        assert(common_params_parse((int) argv.size(), argv.data(), kv, LLAMA_EXAMPLE_SERVER));
+        assert(kv.cache_type_k == GGML_TYPE_NVFP4 && kv.cache_type_v == GGML_TYPE_NVFP4);
+        assert(kv.speculative.draft.cache_type_k == GGML_TYPE_F16 && kv.speculative.draft.cache_type_v == GGML_TYPE_F16);
+    }
+
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,

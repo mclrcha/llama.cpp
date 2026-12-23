@@ -289,6 +289,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
+    GGML_TYPE_NVFP4,
 };
 
 ggml_type common_parse_kv_cache_type(const std::string & s) {
@@ -2530,6 +2531,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"
+            "nvfp4 requires Muse Glimmer, both K and V, and Flash Attention. Sliding-window layers stay f16.\n"
             "allowed values: %s\n"
             "(default: %s)",
             get_all_kv_cache_types().c_str(),
@@ -2543,6 +2545,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-ctv", "--cache-type-v"}, "TYPE",
         string_format(
             "KV cache data type for V\n"
+            "nvfp4 requires Muse Glimmer, both K and V, and Flash Attention. Sliding-window layers stay f16.\n"
             "allowed values: %s\n"
             "(default: %s)",
             get_all_kv_cache_types().c_str(),
@@ -4312,6 +4315,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"}, "TYPE",
         string_format(
             "KV cache data type for K for the draft model\n"
+            "nvfp4 requires Muse Glimmer, both K and V, and Flash Attention. Sliding-window layers stay f16.\n"
             "allowed values: %s\n"
             "(default: %s)",
             get_all_kv_cache_types().c_str(),
@@ -4325,6 +4329,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"}, "TYPE",
         string_format(
             "KV cache data type for V for the draft model\n"
+            "nvfp4 requires Muse Glimmer, both K and V, and Flash Attention. Sliding-window layers stay f16.\n"
             "allowed values: %s\n"
             "(default: %s)",
             get_all_kv_cache_types().c_str(),

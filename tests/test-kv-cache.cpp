@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-model.h"
 #include "llama-graph.h"
 
@@ -16,6 +17,29 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+static void test_muse_nvfp4_cache() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_MUSE_GLIMMER, llama_model_default_params()));
+    init_model(*model, 4);
+    auto & hp = model->hparams;
+    hp.n_embd_head_k_full = hp.n_embd_head_k_swa = 128;
+    hp.n_embd_head_v_full = hp.n_embd_head_v_swa = 128;
+    hp.n_head_arr.fill(32);
+    hp.n_head_kv_arr.fill(2);
+    hp.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    hp.n_swa = 128;
+    hp.set_swa_pattern(4);
+    for (auto type : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4 }) {
+        llama_kv_cache_iswa cache(*model, false, type, type, false, false, false, true,
+                1024, 1, 128, nullptr, nullptr, nullptr, nullptr);
+        auto * base = cache.get_base();
+        auto * swa  = cache.get_swa();
+        const auto local_type = type == GGML_TYPE_NVFP4 ? GGML_TYPE_F16 : type;
+        GGML_ASSERT(base->type_k() == type && base->type_v() == type);
+        GGML_ASSERT(swa->type_k() == local_type && swa->type_v() == local_type);
+        GGML_ASSERT(base->get_size() == 1024 && swa->get_size() == 256);
+    }
 }
 
 static void test_muse_masks() {
@@ -142,6 +166,7 @@ int main() {
     }
 
     llama_backend_init();
+    test_muse_nvfp4_cache();
     test_muse_masks();
 
     {
@@ -151,6 +176,23 @@ int main() {
                 *static_cast<std::string *>(user_data) += text;
             }
         }, &errors);
+
+        // A mixed pair, an unsupported head width or an incompatible draft must
+        // fail before the scheduler tries to dispatch an unsupported kernel.
+        for (llm_arch arch : { LLM_ARCH_MUSE_GLIMMER, LLM_ARCH_DFLASH }) {
+            std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
+            init_model(*model, 1);
+            for (const auto & types : { std::pair{GGML_TYPE_NVFP4, GGML_TYPE_F16},
+                                        std::pair{GGML_TYPE_F16, GGML_TYPE_NVFP4},
+                                        std::pair{GGML_TYPE_NVFP4, GGML_TYPE_NVFP4} }) {
+                auto params = llama_context_default_params();
+                params.type_k = types.first;
+                params.type_v = types.second;
+                errors.clear();
+                GGML_ASSERT(llama_init_from_model(model.get(), params) == nullptr);
+                GGML_ASSERT(errors.find("NVFP4 KV cache requires") != std::string::npos);
+            }
+        }
 
         for (llm_arch arch : { LLM_ARCH_DEEPSEEK2, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
                 LLM_ARCH_DEEPSEEK41, LLM_ARCH_GLM_DSA, LLM_ARCH_GLM5_NEXT, LLM_ARCH_DOTS3NOTE,

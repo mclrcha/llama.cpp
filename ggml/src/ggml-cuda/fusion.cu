@@ -3180,12 +3180,13 @@ static bool ggml_cuda_try_q6_k_rows(ggml_backend_cuda_context & ctx, ggml_cgraph
     return true;
 }
 
-static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i,
+                                 const ggml_tensor * scale = nullptr) {
     const auto * mm = graph->nodes[i];
     const auto * w = mm->src[0];
     const auto * act = mm->src[1];
     const int64_t nt = act->ne[1];
-    const bool pp = nt >= 128 && nt <= 4096 && nt%16 == 0;
+    const bool pp = nt >= 128 && nt <= 4096;
     if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != 256 || w->ne[1] != 8192 || (nt != 4 && !pp) ||
             !ctx.mmvq_cache.enabled || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty() ||
             !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
@@ -3210,20 +3211,21 @@ static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * g
         return false;
     }
     if (pp) {
-        ggml_cuda_hc_up_mmq(ctx, mm, pre);
+        ggml_cuda_hc_up_mmq(ctx, mm, pre, scale);
     } else {
         ggml_cuda_hc_up_q8(ctx, mm, pre);
     }
     return true;
 }
 
-static bool ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     ggml_tensor * scale = graph->nodes[i];
-    if (scale->ne[0] != 260 || scale->ne[1] > 4 || !ggml_is_matrix(scale) ||
+    const bool pp = scale->ne[1] >= 128 && scale->ne[1] <= 4096;
+    if (scale->ne[0] != 260 || (!pp && scale->ne[1] > 4) || !ggml_is_matrix(scale) ||
             scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) || !ggml_is_contiguous(scale->src[0]) ||
             i+3 >= graph->n_nodes || !ggml_can_fuse_subgraph(graph, i,
                 { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { i, i+2 })) {
-        return false;
+        return 0;
     }
     ggml_tensor * view = graph->nodes[i+1];
     ggml_tensor * silu = graph->nodes[i+2];
@@ -3232,7 +3234,17 @@ static bool ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph *
             view->ne[1] != scale->ne[1] || !ggml_is_matrix(view) || view->nb[0] != sizeof(float) ||
             view->nb[1] != scale->nb[1] || silu->src[0] != view || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
             mm->op != GGML_OP_MUL_MAT || mm->src[1] != silu || mm->src[0]->type != GGML_TYPE_Q8_0) {
-        return false;
+        return 0;
+    }
+    if (pp) {
+        // Only scale and pre survive this chain. The first launch finishes
+        // reading the raw projection before the second launch writes pre.
+        const bool fused = ggml_can_fuse_subgraph(graph, i, { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY,
+                    GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { i, i+5 }) &&
+                ggml_cuda_check_fusion_memory_ranges(graph, i, 1, &i, 1,
+                    scale->data == scale->src[0]->data ? scale->src[0] : nullptr, true) &&
+                ggml_cuda_try_hc_up(ctx, graph, i+3, scale);
+        return fused ? 5 : 0;
     }
     // The full scale output survives for the injection view. The compact
     // SiLU result must not overwrite the inputs or the scaled tensor.
@@ -3241,16 +3253,16 @@ static bool ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph *
             !ggml_cuda_check_fusion_memory_ranges(graph, i+1, 2, &output, 1, nullptr, true) ||
             !ggml_cuda_check_fusion_memory_ranges(graph, i, 1, &i, 1,
                 scale->data == scale->src[0]->data ? scale->src[0] : nullptr, true)) {
-        return false;
+        return 0;
     }
     int i_mm = 0;
     int64_t k = 0, rows = 0;
     void * q8 = ggml_cuda_glu_q8_slot(ctx, graph, i+2, silu, i_mm, k, rows);
     if (!q8) {
-        return false;
+        return 0;
     }
     ggml_cuda_op_hc_silu(ctx, scale, silu, q8);
-    return true;
+    return 2;
 }
 
 static bool ggml_cuda_try_shared_expert_add(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
@@ -4256,8 +4268,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (node->op == GGML_OP_MUL_MAT && ggml_cuda_try_hc_up(*cuda_ctx, cgraph, i)) {
         return 2;
     }
-    if (node->op == GGML_OP_SCALE && ggml_cuda_try_hc_silu(*cuda_ctx, cgraph, i)) {
-        return 2;
+    if (node->op == GGML_OP_SCALE) {
+        const int skip = ggml_cuda_try_hc_silu(*cuda_ctx, cgraph, i);
+        if (skip) {
+            return skip;
+        }
     }
     if (node->op == GGML_OP_UNARY && ggml_cuda_try_shared_expert_add(*cuda_ctx, cgraph, i)) {
         return 2;
@@ -4981,6 +4996,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     cgraph->nodes[i+2]->op == GGML_OP_MUL && cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
                     ggml_cuda_hc_rms_enabled(*cuda_ctx)) {
                 params->add_alloc_dep(params->user_data, post->src[0], cgraph->nodes[i+2]);
+                // A partially overlapping norm would clobber another block's residual.
+                params->add_alloc_dep(params->user_data, post->src[1], cgraph->nodes[i+2]);
                 params->add_alloc_dep(params->user_data, post->src[2]->src[0]->src[0], cgraph->nodes[i+2]);
             }
 #endif

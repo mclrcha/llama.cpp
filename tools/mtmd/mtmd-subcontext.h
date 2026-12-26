@@ -47,6 +47,7 @@ struct mtmd_backends {
 
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
+    bool measure_vision_warmup = false;
 
     size_t output_size = 0;
     std::shared_ptr<ggml_backend_buffer> output_buf;

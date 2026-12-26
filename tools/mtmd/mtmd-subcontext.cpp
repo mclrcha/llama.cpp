@@ -641,7 +641,14 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
             backends.output_size = std::max(backends.output_size, ggml_backend_buft_get_alloc_size(backends.bufts.front(), out));
         }
     }
-    ggml_backend_sched_reserve(backends.sched.get(), gf);
+    if (backends.measure_vision_warmup) {
+        // alloc_graph() reserves the graph again for the actual input shape.
+        std::vector<size_t> sizes(backends.ptrs.size());
+        ggml_backend_sched_reserve_size(backends.sched.get(), gf, sizes.data());
+        ggml_backend_sched_reset(backends.sched.get());
+    } else {
+        ggml_backend_sched_reserve(backends.sched.get(), gf);
+    }
     backends.last_graph_sig = 0;
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());

@@ -1203,9 +1203,12 @@ static __global__ void mul_mat_vec_q(
 
 #if defined(GGML_USE_HIP)
 // Called by a converged warp after it wrote `count` contiguous outputs starting at flat index out0 (same group).
-// The last writer of each group of QK8_1 outputs quantizes it like quantize_q8_1 and resets the group counter.
+// When a wave has written this row for all nt tokens, one counter covers
+// the whole batch. The last writer packs the rows in quantize_q8_1 order.
+template <int nt = 1>
 static __device__ __forceinline__ void mmvq_q8_out_group(
-        const float * dst, void * q8_out, unsigned int * counters, const uint32_t out0, const unsigned int count) {
+        const float * dst, void * q8_out, unsigned int * counters, const uint32_t out0,
+        const unsigned int count, const int stride = 0) {
     const int lane = threadIdx.x;
     const uint32_t group = out0 / QK8_1;
     __threadfence();
@@ -1218,15 +1221,21 @@ static __device__ __forceinline__ void mmvq_q8_out_group(
         return;
     }
     __threadfence();
-    const float xi = ((const volatile float *) dst)[group*QK8_1 + lane];
-    const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
-    const float sum  = warp_reduce_sum<QK8_1>(xi);
-    const float d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-    block_q8_1 * y = (block_q8_1 *) q8_out + group;
-    y->qs[lane] = q;
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        const int offset = group + t*stride/QK8_1;
+        const float xi = ((const volatile float *) dst)[offset*QK8_1 + lane];
+        const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+        const float sum  = warp_reduce_sum<QK8_1>(xi);
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        block_q8_1 * y = (block_q8_1 *) q8_out + offset;
+        y->qs[lane] = q;
+        if (lane == 0) {
+            y->ds = make_half2(d, sum);
+        }
+    }
     if (lane == 0) {
-        y->ds = make_half2(d, sum);
         counters[group] = 0;
     }
 }
@@ -1887,6 +1896,12 @@ mul_mat_vec_q_mixed_rdna4(const void * up, const void * gate, const block_q8_1 *
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     float u[n_tokens] = {}, g[n_tokens] = {};
+    constexpr bool shared_q8 = up_type == GGML_TYPE_Q8_0 && gate_type == GGML_TYPE_Q8_0 && n_tokens > 1;
+    if constexpr (shared_q8) {
+        // ggml_cuda_can_fuse_shared_q8 checks the 2048 x 512 weights.
+        ncols = 2048;
+        stride_y = GGML_PAD(2048, MATRIX_ROW_PADDING)/QK8_1;
+    }
     mixed_mmvq_partial<up_type, n_tokens, nwarps>(up, y, blockIdx.x, ncols, stride_y, u);
     mixed_mmvq_partial<gate_type, n_tokens, nwarps>(gate, y, blockIdx.x, ncols, stride_y, g);
     if constexpr (nwarps > 1) {
@@ -1912,7 +1927,7 @@ mul_mat_vec_q_mixed_rdna4(const void * up, const void * gate, const block_q8_1 *
             }
         }
     }
-    if constexpr (up_type == GGML_TYPE_Q8_0 && gate_type == GGML_TYPE_Q8_0 && n_tokens > 1) {
+    if constexpr (shared_q8) {
         float up_value = 0.0f, gate_value = 0.0f;
 #pragma unroll
         for (int t = 0; t < n_tokens; ++t) {
@@ -1935,7 +1950,11 @@ mul_mat_vec_q_mixed_rdna4(const void * up, const void * gate, const block_q8_1 *
         }
     }
     }
-    if (q8_out) {
+    if constexpr (shared_q8) {
+        if (q8_out) {
+            mmvq_q8_out_group<n_tokens>(dst, q8_out, q8_counters, blockIdx.x, 1, nrows);
+        }
+    } else if (q8_out) {
 #pragma unroll
         for (int t = 0; t < n_tokens; ++t) {
             mmvq_q8_out_group(dst, q8_out, q8_counters, t*nrows + blockIdx.x, 1);
@@ -1995,6 +2014,16 @@ static __global__ void __launch_bounds__(128)
 mul_mat_vec_q8_0_q8_1_rdna4(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
                           float * __restrict__ dst, int ncols, int nrows, int stride_y) {
     mul_mat_vec_q8_0_q8_1_rdna4_rows<n_tokens, rows_per_wave, vdr, unroll_factor>(x, y, dst, ncols, nrows, stride_y, blockIdx.x);
+}
+
+// Fix both dimensions for the small Qwen4 verification projections. This
+// removes row guards and stride arithmetic without changing the reduction.
+template <int ncols, int nrows>
+static __global__ void __launch_bounds__(128)
+qwen4_verify_rdna4(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
+                   float * __restrict__ dst, int, int, int) {
+    mul_mat_vec_q8_0_q8_1_rdna4_rows<4, 1>(x, y, dst, ncols, nrows,
+        GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1, blockIdx.x);
 }
 
 // Two projections of the same activation in one launch: the first blocks compute a, the others b.
@@ -2578,6 +2607,13 @@ void ggml_cuda_mul_mat_vec_q(
                     // Four packed dot products per lane shorten these Qwen4 projections on RDNA4.
                     if ((ne00 == 256 && ne01 == 8192) || (ne00 == 2048 && ne01 == 12288)) {
                         kernel = mul_mat_vec_q8_0_q8_1_rdna4<decltype(tokens)::value, decltype(rows)::value, 4>;
+                    }
+                }
+                if constexpr (decltype(tokens)::value == 4 && decltype(rows)::value == 1) {
+                    if (ne00 == 8192 && ne01 == 260) {
+                        kernel = qwen4_verify_rdna4<8192, 260>;
+                    } else if (ne00 == 2048 && ne01 == 512) {
+                        kernel = qwen4_verify_rdna4<2048, 512>;
                     }
                 }
                 ggml_cuda_kernel_launch(kernel, params,

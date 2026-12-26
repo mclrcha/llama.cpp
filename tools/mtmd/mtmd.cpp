@@ -977,6 +977,14 @@ struct mtmd_context {
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
                                                    ctx_params.cb_eval, ctx_params.cb_eval_user_data);
 
+        // Keep the output buffer and the operator checks, but size the compute
+        // buffers for actual images on the R9700. The model fitting pass still
+        // reserves the maximum graph to account for the full vision workload.
+        backends->measure_vision_warmup = !no_alloc && ctx_params.warmup && device &&
+            models.v && !models.a && !models.gen_a && models.v->proj_type == PROJECTOR_TYPE_QWEN3VL &&
+            !std::strncmp(ggml_backend_dev_name(device), "ROCm", 4) &&
+            std::strstr(ggml_backend_dev_description(device), "R9700");
+
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),

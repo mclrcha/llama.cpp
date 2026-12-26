@@ -4790,20 +4790,34 @@ struct test_dflash2_rows : public test_case {
 struct test_hc_up_q8 : public test_case {
     const int64_t tokens;
     const bool reuse;
+    const bool silu;
 
-    test_hc_up_q8(int64_t tokens, bool reuse) : tokens(tokens), reuse(reuse) {}
+    test_hc_up_q8(int64_t tokens, bool reuse, bool silu = false) : tokens(tokens), reuse(reuse), silu(silu) {}
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
     std::string op_desc(ggml_tensor *) override { return "HC_UP_Q8"; }
-    std::string vars() override { return VARS_TO_STR2(tokens, reuse); }
+    std::string vars() override { return VARS_TO_STR3(tokens, reuse, silu); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, tokens);
         auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 8192);
-        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, tokens);
+        ggml_tensor * a;
+        ggml_tensor * scaled = nullptr;
+        if (silu) {
+            auto * raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, tokens);
+            scaled = ggml_scale_bias(ctx, raw, 0.25f, 0.125f);
+            a = ggml_silu(ctx, ggml_view_2d(ctx, scaled, 256, tokens, scaled->nb[1], 0));
+        } else {
+            a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, tokens);
+        }
         auto * mm = ggml_mul_mat(ctx, w, a);
         auto * gate = ggml_reshape_3d(ctx, mm, 2048, 4, tokens);
         auto * pre = ggml_dsv4_hc_pre_gated(ctx, x, gate, 0.25f);
+        if (silu) {
+            auto * inject = ggml_view_2d(ctx, scaled, 4, tokens, scaled->nb[1], 256*sizeof(float));
+            auto * both = ggml_concat(ctx, pre, inject, 0);
+            return reuse ? ggml_concat(ctx, both, a, 0) : both;
+        }
         if (reuse) {
             return ggml_concat(ctx, pre, mm, 0);
         }
@@ -4865,6 +4879,27 @@ struct test_gdn_replay_rows : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// Consume the shared expert's packed activation immediately, including the
+// last group of each token and the non-fused fallback above four tokens.
+struct test_shared_expert_q8 : public test_case {
+    const int64_t tokens;
+
+    explicit test_shared_expert_q8(int64_t tokens) : tokens(tokens) {}
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::string op_desc(ggml_tensor *) override { return "SHARED_EXPERT_Q8"; }
+    std::string vars() override { return VAR_TO_STR(tokens); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        auto * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 512);
+        auto * up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 512);
+        auto * down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 2048);
+        auto * act  = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, gate, x), ggml_mul_mat(ctx, up, x));
+        return ggml_mul_mat(ctx, down, act);
     }
 };
 
@@ -5087,15 +5122,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_dflash2_rows(count, true));
     }
     test_cases.emplace_back(new test_dflash2_rows(129, false));
-    for (int64_t tokens : {3, 4, 128, 144, 145}) {
+    for (int64_t tokens : {3, 4, 127, 128, 143, 144, 145, 255}) {
         test_cases.emplace_back(new test_hc_up_q8(tokens, false));
     }
+    for (int64_t tokens : {4, 127, 128, 129, 143, 1020}) {
+        test_cases.emplace_back(new test_hc_up_q8(tokens, false, true));
+    }
+    test_cases.emplace_back(new test_hc_up_q8(129, true, true));
     test_cases.emplace_back(new test_hc_up_q8(4, true));
     test_cases.emplace_back(new test_hc_up_q8(128, true));
 
     for (bool different : {false, true}) {
         test_cases.emplace_back(new test_mmq_down_ids(different));
         test_cases.emplace_back(new test_gdn_replay_rows(different));
+    }
+
+    for (int64_t tokens : {2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_shared_expert_q8(tokens));
     }
 
     // Prefill GDN output norm/gate fused into the MMQ input quantization.

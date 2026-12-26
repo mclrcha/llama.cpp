@@ -143,10 +143,13 @@ static __global__ void __launch_bounds__(nw*32) hc_up_mmq_rdna4(
         return;
     }
     const int t = t0 + lane%16;
+    // Every lane must participate in the final WMMA tile. Duplicate the last
+    // valid column for inactive lanes and discard it before reading x.
+    const int token = min(t, nt - 1);
     float sum[4][8] = {};
 #pragma unroll 2
     for (int k = 0; k < 8; ++k) {
-        const auto & yb = y[(k/4)*nt + t];
+        const auto & yb = y[(k/4)*nt + token];
         in b;
         ggml_cuda_memcpy_1<16>(b.x, yb.qs + (k%4)*32 + 16*(lane/16));
         const float d = yb.d4[k%4];
@@ -161,6 +164,9 @@ static __global__ void __launch_bounds__(nw*32) hc_up_mmq_rdna4(
                 sum[h][l] += c.x[l]*ds[k][h*16 + acc::get_i(l)]*d;
             }
         }
+    }
+    if (t >= nt) {
+        return;
     }
     const int col = base + acc::get_i(0);
     float out[8] = {};
@@ -186,12 +192,48 @@ static __global__ void __launch_bounds__(nw*32) hc_up_mmq_rdna4(
 #endif
 }
 
-void ggml_cuda_hc_up_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre) {
+// MMQ D4 uses FP32 scales and transposed blocks of 128 values.
+static __device__ __forceinline__ void hc_store_mmq(block_q8_1_mmq * out, int nt, int row, int i, float value) {
+    const float amax = warp_reduce_max<32>(fabsf(value));
+    const float inv = 127.0f / amax;
+    auto & block = out[(i/128)*nt + row];
+    block.qs[i%128] = amax == 0.0f ? 0 : roundf(value * inv);
+    if (i%32 == 0) {
+        block.d4[i%128/32] = 1.0f / inv;
+    }
+}
+
+// Keep all 260 scaled values for the injection view. The up projection
+// consumes only the first 256 after SiLU.
+static __device__ __forceinline__ float hc_scale_silu(const float * x, float * scaled, float scale, float bias) {
+    const int row = blockIdx.x;
+    const int i = threadIdx.x;
+    const int j = row*260 + i;
+    const float s = scale * x[j] + bias;
+    scaled[j] = s;
+    if (i < 4) {
+        scaled[j + 256] = scale * x[j + 256] + bias;
+    }
+    return ggml_cuda_op_silu_single(s);
+}
+
+static __global__ void hc_silu_mmq_rdna4(const float * x, float * scaled, block_q8_1_mmq * out,
+                                         float scale, float bias) {
+    hc_store_mmq(out, gridDim.x, blockIdx.x, threadIdx.x, hc_scale_silu(x, scaled, scale, bias));
+}
+
+void ggml_cuda_hc_up_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre,
+                         const ggml_tensor * scale) {
     const auto * a = mm->src[1];
     const int nt = a->ne[1];
     ggml_cuda_pool_alloc<block_q8_1_mmq> temp(ctx.pool(), size_t(nt)*MATRIX_ROW_PADDING/QK8_1_MMQ);
-    quantize_mmq_q8_1_cuda(a->data, a->type, nullptr, temp.get(), GGML_TYPE_Q8_0, 256, 256, 256*nt, 256*nt,
-                           MATRIX_ROW_PADDING, nt, 1, 1, ctx.stream());
+    if (scale) {
+        hc_silu_mmq_rdna4<<<nt, 256, 0, ctx.stream()>>>((const float *) scale->src[0]->data,
+            (float *) scale->data, temp.get(), ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1));
+    } else {
+        quantize_mmq_q8_1_cuda(a->data, a->type, nullptr, temp.get(), GGML_TYPE_Q8_0, 256, 256, 256*nt, 256*nt,
+                               MATRIX_ROW_PADDING, nt, 1, 1, ctx.stream());
+    }
     CUDA_CHECK(cudaGetLastError());
     constexpr int nw = 8;
     hc_up_mmq_rdna4<nw><<<dim3(128, (nt + 16*nw - 1)/(16*nw)), dim3(32, nw), 0, ctx.stream()>>>(
@@ -226,19 +268,12 @@ static __device__ __forceinline__ void hc_store_mmvq(block_q8_1 * out, int i, fl
     }
 }
 
-// Keep all 260 scaled values for the injection view. The up projection uses
-// only the first 256 after SiLU, padded to the MMVQ row stride.
+// Keep the compact SiLU output and pad its MMVQ copy to the row stride.
 static __global__ void hc_silu_rdna4(const float * x, float * scaled, float * act, block_q8_1 * out,
                                      float scale, float bias) {
     const int row = blockIdx.x;
     const int i = threadIdx.x;
-    const int j = row*260 + i;
-    const float s = scale * x[j] + bias;
-    scaled[j] = s;
-    if (i < 4) {
-        scaled[j + 256] = scale * x[j + 256] + bias;
-    }
-    const float value = ggml_cuda_op_silu_single(s);
+    const float value = hc_scale_silu(x, scaled, scale, bias);
     act[row*256 + i] = value;
     hc_store_mmvq(out, row*MATRIX_ROW_PADDING + i, value);
     for (int k = 256; k < MATRIX_ROW_PADDING; k += 256) {
@@ -288,14 +323,7 @@ static __global__ void hc_post_rms_rdna4(
         if constexpr (std::is_same_v<T, block_q8_1>) {
             hc_store_mmvq(out, it*8192 + offset, value);
         } else if constexpr (std::is_same_v<T, block_q8_1_mmq>) {
-            // MMQ D4 uses FP32 scales and transposed blocks of 128 values.
-            const float amax = warp_reduce_max<32>(fabsf(value));
-            const float inv = 127.0f / amax;
-            auto & block = out[(offset/128)*(gridDim.x/4) + it];
-            block.qs[offset%128] = amax == 0.0f ? 0 : roundf(value * inv);
-            if (offset%32 == 0) {
-                block.d4[offset%128/32] = 1.0f / inv;
-            }
+            hc_store_mmq(out, gridDim.x/4, it, offset, value);
         }
     }
 }

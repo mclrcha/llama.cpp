@@ -1977,9 +1977,11 @@ mul_mat_vec_q_mixed_rdna4(const void * up, const void * gate, const block_q8_1 *
 
 #if defined(GGML_USE_HIP)
 // Reuse activations across rows and unroll weight loads, as in the Vulkan matvec shaders.
-template <int n_tokens, int rows_per_wave, int vdr = n_tokens == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ, int unroll_factor = 4>
+template <int n_tokens, int rows_per_wave, int vdr = n_tokens == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ, int unroll_factor = 4,
+          bool scale_hc = false>
 static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_rdna4_rows(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
-                          float * __restrict__ dst, int ncols, int nrows, int stride_y, int block) {
+                          float * __restrict__ dst, int ncols, int nrows, int stride_y, int block,
+                          float scale = 1.0f, float bias = 0.0f) {
     const int row = block * (4 * rows_per_wave) + threadIdx.y * rows_per_wave;
     if (row >= nrows) {
         return;
@@ -2015,7 +2017,7 @@ static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_rdna4_rows(const bl
         for (int t = 0; t < n_tokens; ++t) {
             sum[t][r] = warp_reduce_sum<32>(sum[t][r]);
             if (lane == 0 && row + r < nrows) {
-                dst[t * nrows + row + r] = sum[t][r];
+                dst[t * nrows + row + r] = scale_hc ? scale * sum[t][r] + bias : sum[t][r];
             }
         }
     }
@@ -2036,6 +2038,13 @@ qwen4_verify_rdna4(const block_q8_0 * __restrict__ x, const block_q8_1 * __restr
                    float * __restrict__ dst, int, int, int) {
     mul_mat_vec_q8_0_q8_1_rdna4_rows<4, 1>(x, y, dst, ncols, nrows,
         GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1, blockIdx.x);
+}
+
+static __global__ void __launch_bounds__(128)
+hc_down_scale_rdna4(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
+                    float * __restrict__ dst, float scale, float bias) {
+    mul_mat_vec_q8_0_q8_1_rdna4_rows<4, 1, VDR_Q8_0_Q8_1_MMVQ, 4, true>(x, y, dst, 8192, 260,
+        GGML_PAD(8192, MATRIX_ROW_PADDING)/QK8_1, blockIdx.x, scale, bias);
 }
 
 // Two projections of the same activation in one launch: the first blocks compute a, the others b.
@@ -2192,10 +2201,31 @@ void ggml_cuda_mmvq_q6_k_rows(ggml_backend_cuda_context & ctx, const ggml_tensor
 // One group of 16 lanes computes one 256-wide gate. The original Q8_0
 // matvec uses only its first 16 lanes for this width, so the remaining
 // reductions can be performed in the same XOR order.
+template <bool fuse_silu>
 static __global__ void __launch_bounds__(512) hc_up_q8_rdna4(
         const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ y,
-        const float * __restrict__ x, float * __restrict__ dst, block_q8_1 * __restrict__ q, float scale) {
+        const float * __restrict__ x, float * __restrict__ dst, block_q8_1 * __restrict__ q, float scale,
+        const float * __restrict__ scaled) {
     const int tid = threadIdx.x;
+    // In verification, all four 256-wide SiLU rows fit in LDS. Recreate
+    // them per block to avoid launching a separate global pack kernel.
+    // Q8_0 uses only the scale of each Q8_1 block, never its sum.
+    constexpr int stride = 256 / QK8_1;
+    __shared__ block_q8_1 local_y[fuse_silu ? 4*stride : 1];
+    if constexpr (fuse_silu) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int pos = tid + j*512;
+            const float act  = ggml_cuda_op_silu_single(scaled[(pos/256)*260 + pos%256]);
+            const float amax = warp_reduce_max<QK8_1>(fabsf(act));
+            const float d    = amax / 127.0f;
+            local_y[pos/QK8_1].qs[pos%QK8_1] = amax == 0.0f ? 0 : roundf(act / d);
+            if (pos%QK8_1 == 0) {
+                local_y[pos/QK8_1].ds = make_half2(d, 0.0f);
+            }
+        }
+        __syncthreads();
+    }
     const int lane = tid % 16;
     __shared__ float gates[4][4][32];
     const int channel = tid/16;
@@ -2210,7 +2240,7 @@ static __global__ void __launch_bounds__(512) hc_up_q8_rdna4(
         }
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const block_q8_1 & yb = y[t*(MATRIX_ROW_PADDING/QK8_1) + lane/2];
+            const block_q8_1 & yb = fuse_silu ? local_y[t*stride + lane/2] : y[t*(MATRIX_ROW_PADDING/QK8_1) + lane/2];
             int vy[4];
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
@@ -2252,13 +2282,22 @@ static __global__ void __launch_bounds__(512) hc_up_q8_rdna4(
     }
 }
 
-void ggml_cuda_hc_up_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre) {
+void ggml_cuda_hc_up_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre,
+                        const ggml_tensor * scale) {
     ggml_cuda_pool_alloc<char> tmp(ctx.pool());
-    const auto * y = (const block_q8_1 *) mmvq_get_src1_q8_1(ctx, mm->src[1], tmp, ctx.stream());
+    const ggml_tensor * proj = scale ? scale->src[0] : mm;
+    const auto * y = (const block_q8_1 *) mmvq_get_src1_q8_1(ctx, proj->src[1], tmp, ctx.stream());
+    if (scale) {
+        hc_down_scale_rdna4<<<65, dim3(32, 4), 0, ctx.stream()>>>(
+            (const block_q8_0 *) proj->src[0]->data, y, (float *) scale->data,
+            ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1));
+        CUDA_CHECK(cudaGetLastError());
+    }
     auto * q = (block_q8_1 *) ctx.mmvq_cache.reserve(pre);
-    hc_up_q8_rdna4<<<64, 512, 0, ctx.stream()>>>(
-        (const block_q8_0 *) mm->src[0]->data, y, (const float *) pre->src[0]->data,
-        (float *) pre->data, q, ggml_get_op_params_f32(pre, 0));
+    const auto kernel = scale ? hc_up_q8_rdna4<true> : hc_up_q8_rdna4<false>;
+    kernel<<<64, 512, 0, ctx.stream()>>>(
+        (const block_q8_0 *) mm->src[0]->data, scale ? nullptr : y, (const float *) pre->src[0]->data,
+        (float *) pre->data, q, ggml_get_op_params_f32(pre, 0), scale ? (const float *) scale->data : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 #endif

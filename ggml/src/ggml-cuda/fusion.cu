@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cfloat>
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>
@@ -910,7 +911,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 
         args.norm = true;
         for (const ggml_op op : norm_ops) {
-            if (nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+            if (node_idx < n_nodes && nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
                 node_idx++;
             } else {
                 args.norm = false;
@@ -920,7 +921,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 
         // the sum is clamped from below, or a SCALE with scale 1 adds a bias (DeepSeek-V4.1, Inkling 2)
         const ggml_tensor * denom = node_idx < n_nodes ? nodes[node_idx] : nullptr;
-        const bool is_clamp = denom && denom->op == GGML_OP_CLAMP;
+        const bool is_clamp = denom && denom->op == GGML_OP_CLAMP && ggml_get_op_params_f32(denom, 1) >= FLT_MAX;
         const bool is_bias  = denom && denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
         if ((!is_clamp && !is_bias) || denom->src[0] != nodes[node_idx - 1]) {
             args.norm = false;
@@ -930,14 +931,14 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
 
         // DIV <- CLAMP|SCALE, RESHAPE
-        if (nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
             nodes[node_idx]->src[0] != nodes[node_idx - 3]) {
             args.norm = false;
             return true;
         }
         node_idx++;
 
-        if (nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
             args.norm = false;
             return true;
         }
@@ -945,7 +946,8 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1] &&
+            ggml_get_op_params_f32(nodes[node_idx], 1) == 0.0f) {
         args.scale = true;
     }
 
@@ -2793,10 +2795,11 @@ static int ggml_cuda_try_router_pair(ggml_backend_cuda_context &ctx,ggml_cgraph 
         std::vector<ggml_op> tops={GGML_OP_SOFT_MAX,GGML_OP_RESHAPE,GGML_OP_ARGSORT,GGML_OP_VIEW,GGML_OP_GET_ROWS};
         int out_nodes[2]={j+3,0};
         ggml_tensor *ids=graph->nodes[j+3];
-        const ggml_tensor *clamp=nullptr,*scale=nullptr;
+        const ggml_tensor *denom=nullptr,*scale=nullptr;
         if(args.norm) {
-            tops.insert(tops.end(),{GGML_OP_RESHAPE,GGML_OP_SUM_ROWS,GGML_OP_CLAMP,GGML_OP_DIV,GGML_OP_RESHAPE});
-            clamp=graph->nodes[j+tops.size()-3];
+            tops.insert(tops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP,
+                                      GGML_OP_DIV, GGML_OP_RESHAPE });
+            denom=graph->nodes[j+tops.size()-3];
         }
         if(args.scale) {
             tops.insert(tops.end(),{GGML_OP_SCALE});
@@ -2811,7 +2814,7 @@ static int ggml_cuda_try_router_pair(ggml_backend_cuda_context &ctx,ggml_cgraph 
                 ggml_cuda_check_fusion_memory_ranges(graph,j,tops.size(),out_nodes,2,logits_may_alias) &&
                 // the gate output must survive the selection writes (ids/weights may alias the logits, as in topk_moe_cuda)
                 !overlaps(ids,gate) && !overlaps(weights,gate) && !overlaps(ids,weights)) {
-            ggml_cuda_router_topk(ctx,router,gate,weights,ids,clamp,scale,args);
+            ggml_cuda_router_topk(ctx,router,gate,weights,ids,denom,scale,args);
             return 1+int(tops.size());
         }
     }
@@ -3213,12 +3216,12 @@ static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * g
     if (pp) {
         ggml_cuda_hc_up_mmq(ctx, mm, pre, scale);
     } else {
-        ggml_cuda_hc_up_q8(ctx, mm, pre);
+        ggml_cuda_hc_up_q8(ctx, mm, pre, scale);
     }
     return true;
 }
 
-static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, bool with_down = false) {
     ggml_tensor * scale = graph->nodes[i];
     const bool pp = scale->ne[1] >= 128 && scale->ne[1] <= 4096;
     if (scale->ne[0] != 260 || (!pp && scale->ne[1] > 4) || !ggml_is_matrix(scale) ||
@@ -3235,6 +3238,31 @@ static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * 
             view->nb[1] != scale->nb[1] || silu->src[0] != view || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
             mm->op != GGML_OP_MUL_MAT || mm->src[1] != silu || mm->src[0]->type != GGML_TYPE_Q8_0) {
         return 0;
+    }
+    if (with_down) {
+        // Keep the entire scaled projection for the injection view. The
+        // down projection, SiLU and up projection must have no other users.
+        const auto * down = scale->src[0];
+        const int outputs[] = { i, i+5 };
+        if (down != graph->nodes[i-1] || !ggml_can_fuse_subgraph(graph, i-1, {
+                    GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY,
+                    GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { i, i+5 }) ||
+                !ggml_cuda_check_fusion_memory_ranges(graph, i-1, 7, outputs, 2, nullptr, true)) {
+            return 0;
+        }
+        const auto * w = down->src[0];
+        const auto * x = down->src[1];
+        const auto * pre = graph->nodes[i+5];
+        const uintptr_t a = reinterpret_cast<uintptr_t>(pre->data);
+        const uintptr_t b = reinterpret_cast<uintptr_t>(scale->data);
+        if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_Q8_0 || w->ne[0] != 8192 || w->ne[1] != 260 ||
+                !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
+                !w->buffer || ggml_cuda_mm_has_scales(down) || ggml_prec_get_src(down, 1) != GGML_PREC_UNDEFINED ||
+                w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
+                (a < b + ggml_nbytes(scale) && b < a + ggml_nbytes(pre))) {
+            return 0;
+        }
+        return ggml_cuda_try_hc_up(ctx, graph, i+3, scale) ? 6 : 0;
     }
     if (pp) {
         // Only scale and pre survive this chain. The first launch finishes
@@ -4264,6 +4292,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
     if (node->op == GGML_OP_MUL_MAT && ggml_cuda_try_q6_k_rows(*cuda_ctx, cgraph, i)) {
         return 2;
+    }
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 260 && node->ne[1] == 4 && i+6 < cgraph->n_nodes &&
+            cgraph->nodes[i+1]->op == GGML_OP_SCALE) {
+        const int fused = ggml_cuda_try_hc_silu(*cuda_ctx, cgraph, i+1, true);
+        if (fused) {
+            return fused;
+        }
     }
     if (node->op == GGML_OP_MUL_MAT && ggml_cuda_try_hc_up(*cuda_ctx, cgraph, i)) {
         return 2;

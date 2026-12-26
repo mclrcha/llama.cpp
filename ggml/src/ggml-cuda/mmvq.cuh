@@ -46,7 +46,8 @@ void ggml_cuda_moe_down_reduce(ggml_backend_cuda_context & ctx, const ggml_tenso
 void ggml_cuda_mmvq_q6_k_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
                               const ggml_tensor * ids, ggml_tensor * dst);
 
-void ggml_cuda_hc_up_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre);
+void ggml_cuda_hc_up_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre,
+                        const ggml_tensor * scale);
 
 void ggml_cuda_q8_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
 #endif

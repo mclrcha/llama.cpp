@@ -19,6 +19,26 @@ struct topk_moe_config {
     float norm_bias;
 };
 
+// Keep the standalone and the fused router on exactly the same normalization.
+static topk_moe_config make_topk_moe_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom,
+                                             float & clamp_val) {
+    topk_moe_config config{};
+    config.use_sigmoid       = args.sigmoid;
+    config.use_sqrt_softplus = args.sqrt_softplus;
+    config.with_norm         = denom != nullptr;
+    config.delayed_softmax   = args.delayed_softmax;
+    config.n_groups          = args.n_groups;
+    config.n_group_used      = args.n_group_used;
+
+    clamp_val = -INFINITY;
+    if (denom && denom->op == GGML_OP_SCALE) {
+        config.norm_bias = ggml_get_op_params_f32(denom, 1);
+    } else if (denom) {
+        clamp_val = ggml_get_op_params_f32(denom, 0);
+    }
+    return config;
+}
+
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
 __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
@@ -176,7 +196,7 @@ static __device__ __forceinline__ void topk_moe_load(const float * logits, float
     }
 }
 
-template <int n_experts, bool has_bias>
+template <int n_experts, bool has_bias, bool split_argmax = false>
 static __device__ __forceinline__ void topk_moe_select(float (&wt)[calc_experts_per_thread(n_experts, ggml_cuda_get_physical_warp_size())],
         float * weights, int32_t * ids, float * bias, const int n_expert_used, const float clamp_val, const float scale_val,
         const topk_moe_config config, const int lane) {
@@ -290,18 +310,37 @@ static __device__ __forceinline__ void topk_moe_select(float (&wt)[calc_experts_
                 }
             }
 
+            if constexpr (split_argmax) {
+                // All scores have been sanitized. Reduce the score first, then
+                // break ties by lowest global id. Keep the sum on the winning
+                // lanes, just as in the paired reduction below.
+                const float best = warp_reduce_max<warp_size>(max_val);
+                max_expert = max_val == best ? max_expert : n_experts;
+                max_val = best;
 #pragma unroll
-            for (int mask = warp_size / 2; mask > 0; mask /= 2) {
-                const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
-                const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
-                if (val > max_val || (val == max_val && expert < max_expert)) {
-                    max_val    = val;
-                    max_expert = expert;
+                for (int mask = warp_size / 2; mask > 0; mask /= 2) {
+                    max_expert = min(max_expert, ggml_cuda_shfl_xor(max_expert, mask, warp_size));
                 }
-            }
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; ++i) {
+                    if (max_expert == i * warp_size + lane) {
+                        wt[i] = -INFINITY;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int mask = warp_size / 2; mask > 0; mask /= 2) {
+                    const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
+                    const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
+                    if (val > max_val || (val == max_val && expert < max_expert)) {
+                        max_val    = val;
+                        max_expert = expert;
+                    }
+                }
 
-            if ((max_expert & (warp_size - 1)) == lane) {
-                wt[max_expert / warp_size] = -INFINITY;
+                if ((max_expert & (warp_size - 1)) == lane) {
+                    wt[max_expert / warp_size] = -INFINITY;
+                }
             }
         }
 
@@ -381,7 +420,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 #if defined(GGML_USE_HIP)
 // Router + shared expert gate, then the last block to finish selects the experts of every token (one warp per token),
 // with the code of topk_moe_cuda (softmax gating, no bias).
-template <int n_tokens>
+template <int n_tokens, bool eight = false>
 static __global__ void __launch_bounds__(128)
 router_topk_f32(const float * x, const float * y, float * logits, const float * gate, float * gate_out, float * weights,
         int32_t * ids, unsigned int * counter, const int n_expert_used, const float clamp_val, const float scale_val,
@@ -409,8 +448,13 @@ router_topk_f32(const float * x, const float * y, float * logits, const float * 
     // weights and ids can alias the logits: every token reads its logits first
     __syncthreads();
     if (w < n_tokens) {
-        topk_moe_select<256, false>(wt, weights + n_expert_used*w, ids + 256*w, nullptr, n_expert_used, clamp_val, scale_val,
-            config, lane);
+        const int used = eight ? 8 : n_expert_used;
+        // The router pair matcher admits only ungrouped softmax gating.
+        topk_moe_config router_config{};
+        router_config.with_norm = config.with_norm;
+        router_config.norm_bias = config.norm_bias;
+        topk_moe_select<256, false, eight>(wt, weights + used*w, ids + 256*w, nullptr, used, clamp_val, scale_val,
+            router_config, lane);
     }
     if (threadIdx.x == 0) {
         *counter = 0;
@@ -418,20 +462,17 @@ router_topk_f32(const float * x, const float * y, float * logits, const float * 
 }
 
 void ggml_cuda_router_topk(ggml_backend_cuda_context & ctx, ggml_tensor * router, ggml_tensor * gate, ggml_tensor * weights,
-        ggml_tensor * ids, const ggml_tensor * clamp, const ggml_tensor * scale, const ggml_cuda_topk_moe_args & args) {
-    topk_moe_config config;
-    config.use_sigmoid       = args.sigmoid;
-    config.use_sqrt_softplus = args.sqrt_softplus;
-    config.with_norm         = clamp != nullptr;
-    config.delayed_softmax   = args.delayed_softmax;
-    config.n_groups          = args.n_groups;
-    config.n_group_used      = args.n_group_used;
-    GGML_ASSERT(!config.delayed_softmax && config.n_groups == 0 && router->ne[0] == 256 && ids->nb[1] == 256*sizeof(int32_t));
-    const float clamp_val = clamp ? ggml_get_op_params_f32(clamp, 0) : -INFINITY;
+        ggml_tensor * ids, const ggml_tensor * denom, const ggml_tensor * scale, const ggml_cuda_topk_moe_args & args) {
+    float clamp_val;
+    const auto config = make_topk_moe_config(args, denom, clamp_val);
+    GGML_ASSERT(!config.delayed_softmax && !config.use_sigmoid && !config.use_sqrt_softplus && config.n_groups == 0 &&
+                router->ne[0] == 256 && ids->nb[1] == 256*sizeof(int32_t));
     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
     const ggml_cuda_kernel_launch_params params(dim3(257), dim3(128), 0, ctx.stream());
     const auto launch = [&](auto tokens) {
-        ggml_cuda_kernel_launch(router_topk_f32<decltype(tokens)::value>, params,
+        constexpr int nt = decltype(tokens)::value;
+        const auto kernel = nt == 4 && weights->ne[1] == 8 ? router_topk_f32<4, true> : router_topk_f32<nt>;
+        ggml_cuda_kernel_launch(kernel, params,
             static_cast<const float *>(router->src[0]->data), static_cast<const float *>(router->src[1]->data),
             static_cast<float *>(router->data), static_cast<const float *>(gate->src[0]->data), static_cast<float *>(gate->data),
             static_cast<float *>(weights->data), static_cast<int32_t *>(ids->data), ctx.mmvq_cache.extra_counter(0),
@@ -552,25 +593,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const int n_expert_used = weights->ne[1];
 
-    const bool with_norm = denom != nullptr;
-
-    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
-    float clamp_val = -INFINITY;
-    float norm_bias = 0.0f;
-    if (denom && denom->op == GGML_OP_SCALE) {
-        norm_bias = ggml_get_op_params_f32(denom, 1);
-    } else if (denom) {
-        clamp_val = ggml_get_op_params_f32(denom, 0);
-    }
-
-    topk_moe_config config;
-    config.use_sigmoid       = args.sigmoid;
-    config.use_sqrt_softplus = args.sqrt_softplus;
-    config.with_norm         = with_norm;
-    config.delayed_softmax   = args.delayed_softmax;
-    config.n_groups          = args.n_groups;
-    config.n_group_used      = args.n_group_used;
-    config.norm_bias         = norm_bias;
+    float clamp_val;
+    const auto config = make_topk_moe_config(args, denom, clamp_val);
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,

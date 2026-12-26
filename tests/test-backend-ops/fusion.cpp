@@ -4715,6 +4715,82 @@ struct test_gdn_gates : public test_case {
     }
 };
 
+// Keep the gate and router adjacent, as in the verification graph.
+// Stop at intermediate nodes too: the rest of the normalization is optional.
+struct test_qwen4_router_decode : public test_case {
+    const int tokens;
+    const bool bias;
+    const ggml_op last;
+    const bool fallback;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * ids = nullptr;
+    ggml_tensor * result = nullptr;
+
+    test_qwen4_router_decode(int tokens, bool bias, ggml_op last, bool fallback = false) :
+        tokens(tokens), bias(bias), last(last), fallback(fallback) {}
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "QWEN4_ROUTER_DECODE"; }
+    std::string vars() override { return VARS_TO_STR4(tokens, bias, last, fallback); }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { gate, ids, result }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1), x);
+        if (gf) {
+            ggml_build_forward_expand(gf, gate);
+        }
+        auto * logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 256), x);
+        auto * probs = ggml_soft_max(ctx, logits);
+        ids = ggml_argsort_top_k(ctx, probs, 8);
+        auto * rows = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, 256, tokens), ids);
+        auto * weights = ggml_reshape_2d(ctx, rows, 8, tokens);
+        result = weights;
+        if (last == GGML_OP_RESHAPE) {
+            return result;
+        }
+        auto * sum = ggml_sum_rows(ctx, weights);
+        // The fused kernel supports a lower clamp and a final multiplier,
+        // but neither an upper clamp nor a final additive bias.
+        result = bias ? ggml_scale_bias(ctx, sum, 1.0f, 0.125f) :
+                        ggml_clamp(ctx, sum, fallback ? 0.0f : 0.25f, fallback ? 0.05f : INFINITY);
+        if (last == result->op) {
+            return result;
+        }
+        result = ggml_div(ctx, weights, result);
+        if (last == GGML_OP_DIV) {
+            return result;
+        }
+        result = ggml_reshape_3d(ctx, result, 1, 8, tokens);
+        if (fallback && bias) {
+            result = ggml_scale_bias(ctx, result, 1.5f, 0.5f);
+        }
+        return result;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // Select one column of the weights per token. This gives a known
+        // ordering even in the presence of CPU vs GPU reduction differences.
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->ne[0] != 2048 || t->type != GGML_TYPE_F32) {
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t), 0.0f);
+            if (t == gate->src[1]) {
+                for (int j = 0; j < tokens; ++j) {
+                    data[j*2048 + j] = 1.0f;
+                }
+            } else {
+                for (int i = 0; i < t->ne[1]; ++i) {
+                    for (int j = 0; j < tokens; ++j) {
+                        data[i*2048 + j] = float((i*37 + j*71 + 1)%256) / 32.0f;
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
 struct test_qwen4_prefill_router : public test_case {
     const int64_t tokens;
     const bool strided;
@@ -4800,12 +4876,14 @@ struct test_hc_up_q8 : public test_case {
     const int64_t tokens;
     const bool reuse;
     const bool silu;
+    const bool down;
 
-    test_hc_up_q8(int64_t tokens, bool reuse, bool silu = false) : tokens(tokens), reuse(reuse), silu(silu) {}
+    test_hc_up_q8(int64_t tokens, bool reuse, bool silu = false, bool down = false) :
+        tokens(tokens), reuse(reuse), silu(silu), down(down) {}
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
     std::string op_desc(ggml_tensor *) override { return "HC_UP_Q8"; }
-    std::string vars() override { return VARS_TO_STR3(tokens, reuse, silu); }
+    std::string vars() override { return VARS_TO_STR4(tokens, reuse, silu, down); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, tokens);
@@ -4813,7 +4891,9 @@ struct test_hc_up_q8 : public test_case {
         ggml_tensor * a;
         ggml_tensor * scaled = nullptr;
         if (silu) {
-            auto * raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, tokens);
+            auto * raw = down ? ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, 260),
+                                               ggml_reshape_2d(ctx, x, 8192, tokens)) :
+                                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, tokens);
             scaled = ggml_scale_bias(ctx, raw, 0.25f, 0.125f);
             a = ggml_silu(ctx, ggml_view_2d(ctx, scaled, 256, tokens, scaled->nb[1], 0));
         } else {
@@ -5162,10 +5242,22 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
-    for (int64_t tokens : {31, 32, 33, 130, 1024}) {
+    for (int64_t tokens : {31, 32, 33, 63, 64, 65, 130, 1020, 1024}) {
         test_cases.emplace_back(new test_qwen4_prefill_router(tokens, false));
     }
     test_cases.emplace_back(new test_qwen4_prefill_router(128, true));
+    for (bool bias : { false, true }) {
+        for (int nt : { 1, 2, 3, 4 }) {
+            test_cases.emplace_back(new test_qwen4_router_decode(nt, bias, GGML_OP_NONE));
+        }
+        test_cases.emplace_back(new test_qwen4_router_decode(4, bias, GGML_OP_NONE, true));
+        for (ggml_op last : { GGML_OP_RESHAPE, bias ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV }) {
+            test_cases.emplace_back(new test_qwen4_router_decode(4, bias, last));
+        }
+    }
+    for (bool reuse : { false, true }) {
+        test_cases.emplace_back(new test_hc_up_q8(4, reuse, true, true));
+    }
 
     for (bool strided : {false, true}) {
         test_cases.emplace_back(new test_dflash2_selector(strided));

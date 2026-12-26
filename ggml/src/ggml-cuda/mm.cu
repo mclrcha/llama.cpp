@@ -44,7 +44,7 @@ static __global__ void __launch_bounds__(256) selector_scores_rdna4(
 // change between launches of the server. Tiny differences in this reduction
 // can change the selected experts. Keep a fixed order for every output,
 // matching the 64-token panels of the reference RDNA4 GEMM.
-static __global__ void __launch_bounds__(64) router_prefill_rdna4(
+static __global__ void __launch_bounds__(128) router_prefill_rdna4(
         const float4 * __restrict__ weights, const float4 * __restrict__ input, float * __restrict__ dst, int n) {
     const int tid = threadIdx.x;
     const int row0 = blockIdx.x * 32;
@@ -52,36 +52,38 @@ static __global__ void __launch_bounds__(64) router_prefill_rdna4(
     // Rotate each token panel by 64 elements, wrapping around after all 2048.
     const int offset = token0 % 2048;
     const int lane = tid % 8;
-    __shared__ float w[32][32 + 4];
-    __shared__ float x[32][64 + 4];
-    float sum[4][8] = {};
+    // Four waves compute a 32 x 64 panel. Each lane accumulates 4 x 4
+    // outputs, and one padding column offsets successive rows in LDS.
+    __shared__ float w[32][32 + 1];
+    __shared__ float x[32][64 + 1];
+    float sum[4][4] = {};
 #pragma unroll 1
     for (int base = 0; base < 2048; base += 32) {
         const int col = ((base + offset) % 2048)/4 + lane;
-        float4 wv[4], xv[8];
+        float4 wv[2], xv[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            wv[i] = weights[(row0 + tid/8 + i*8)*512 + col];
+        for (int i = 0; i < 2; ++i) {
+            wv[i] = weights[(row0 + tid/8 + i*16)*512 + col];
         }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int token = token0 + tid/8 + i*8;
+        for (int i = 0; i < 4; ++i) {
+            const int token = token0 + tid/8 + i*16;
             xv[i] = token < n ? input[size_t(token)*512 + col] : float4{};
         }
         if (base > 0) {
             __syncthreads();
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int r = tid/8 + i*8;
+        for (int i = 0; i < 2; ++i) {
+            const int r = tid/8 + i*16;
             w[4*lane + 0][r] = wv[i].x;
             w[4*lane + 1][r] = wv[i].y;
             w[4*lane + 2][r] = wv[i].z;
             w[4*lane + 3][r] = wv[i].w;
         }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int r = tid/8 + i*8;
+        for (int i = 0; i < 4; ++i) {
+            const int r = tid/8 + i*16;
             x[4*lane + 0][r] = xv[i].x;
             x[4*lane + 1][r] = xv[i].y;
             x[4*lane + 2][r] = xv[i].z;
@@ -92,21 +94,21 @@ static __global__ void __launch_bounds__(64) router_prefill_rdna4(
         for (int k = 0; k < 32; ++k) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float val = x[k][tid/4 + j*16];
+                const float val = x[k][tid/8 + j*16];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    sum[j][i] = fmaf(w[k][tid%4 + i*4], val, sum[j][i]);
+                for (int i = 0; i < 4; ++i) {
+                    sum[j][i] = fmaf(w[k][tid%8 + i*8], val, sum[j][i]);
                 }
             }
         }
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int token = token0 + tid/4 + j*16;
+        const int token = token0 + tid/8 + j*16;
         if (token < n) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                dst[256*token + row0 + tid%4 + i*4] = sum[j][i];
+            for (int i = 0; i < 4; ++i) {
+                dst[256*token + row0 + tid%8 + i*8] = sum[j][i];
             }
         }
     }
@@ -359,7 +361,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 s01 == 2048 && s11 == 2048 && ldc == 256 && ggml_cuda_is_aligned(src0, alignof(float4)) &&
                 ggml_cuda_is_aligned(src1, alignof(float4)) && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) &&
                 std::strstr(src0->name, "ffn_gate_inp.weight")) {
-            router_prefill_rdna4<<<dim3(8, (ne11 + 63)/64), 64, 0, main_stream>>>(
+            router_prefill_rdna4<<<dim3(8, (ne11 + 63)/64), 128, 0, main_stream>>>(
                 (const float4 *) src0_ptr, (const float4 *) src1_ptr, (float *) dst_ptr, ne11);
             CUDA_CHECK(cudaGetLastError());
             return false;

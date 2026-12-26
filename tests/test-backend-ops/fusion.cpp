@@ -4762,14 +4762,23 @@ struct test_dflash2_rows : public test_case {
     std::string vars() override { return VARS_TO_STR2(count, broadcast); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 2048, 257);
-        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
-        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, count, 4);
-        if (broadcast) {
-            ids->nb[1] = 0;
+        // A single row gives just four logits. Their norm can be nearly zero
+        // even for normal CPU vs. GPU quantization error. Keep the one-row
+        // kernel and compare a sample of independent projections at the same NMSE.
+        const int trials = count == 1 ? 8 : 1;
+        ggml_tensor * result = nullptr;
+        for (int i = 0; i < trials; ++i) {
+            auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 2048, 257);
+            auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+            auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, count, 4);
+            if (broadcast) {
+                ids->nb[1] = 0;
+            }
+            auto * full = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w, x), 1, 257, 4);
+            auto * rows = ggml_get_rows(ctx, full, ids);
+            result = result ? ggml_concat(ctx, result, rows, 1) : rows;
         }
-        auto * full = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w, x), 1, 257, 4);
-        return ggml_get_rows(ctx, full, ids);
+        return result;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -4826,6 +4835,49 @@ struct test_hc_up_q8 : public test_case {
             return ggml_concat(ctx, pre, ggml_mul_mat(ctx, next, pre), 0);
         }
         return pre;
+    }
+};
+
+// Qwen4 routes eight experts out of 256. At 513 tokens the MMQ tile width
+// crosses from 16 to 32. Include partial tiles, empty experts and the small
+// verification batch, where different tokens can share an expert at different ranks.
+struct test_qwen4_expert_tiles : public test_case {
+    const ggml_type type;
+    const bool down;
+    const int tokens;
+
+    test_qwen4_expert_tiles(ggml_type type, bool down, int tokens) : type(type), down(down), tokens(tokens) {}
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::string op_desc(ggml_tensor *) override { return "QWEN4_EXPERT_TILES"; }
+    std::string vars() override { return VAR_TO_STR(type) + "," + VAR_TO_STR(down) + "," + VAR_TO_STR(tokens); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int k = down ? 512 : 2048;
+        const int n = down ? 2048 : 512;
+        auto * scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, tokens);
+        ggml_set_name(scores, "scores");
+        auto * ids = ggml_argsort_top_k(ctx, scores, 8);
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, down ? 8 : 1, tokens);
+        auto * w = ggml_new_tensor_3d(ctx, type, k, n, 256);
+        return ggml_mul_mat_id(ctx, w, x, ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "scores") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<float> scores(256*tokens, 0.0f);
+            for (int i = 0; i < tokens; ++i) {
+                const int start = i%3 == 0 ? i%16 : i%240;
+                for (int j = 0; j < 8; ++j) {
+                    scores[i*256 + start + j] = float(8 - j);
+                }
+            }
+            ggml_backend_tensor_set(t, scores.data(), 0, ggml_nbytes(t));
+        }
     }
 };
 
@@ -5132,6 +5184,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_hc_up_q8(4, true));
     test_cases.emplace_back(new test_hc_up_q8(128, true));
 
+    for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        test_cases.emplace_back(new test_qwen4_expert_tiles(type, false, 513));
+    }
+    for (auto type : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_qwen4_expert_tiles(type, true, 4));
+        test_cases.emplace_back(new test_qwen4_expert_tiles(type, true, 719));
+    }
     for (bool different : {false, true}) {
         test_cases.emplace_back(new test_mmq_down_ids(different));
         test_cases.emplace_back(new test_gdn_replay_rows(different));

@@ -1300,11 +1300,23 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    uint32_t xrow   = blockIdx.x;
+    uint32_t expert = blockIdx.y;
+#if defined(RDNA4)
+    if constexpr (!has_fusion && (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && c_rows_per_block == 2 && type_dst == GGML_TYPE_F32) {
+        if (gridDim.y == 8 && gridDim.x == 1024 && ncols_x == 512 && nrows_x == 2048) {
+            // Interleave eight row blocks per rank so tokens that select the
+            // same expert at different ranks can reuse the same cache lines.
+            expert = (blockIdx.x >> 3) & 7;
+            xrow   = blockIdx.y*128 + (blockIdx.x/64)*8 + (blockIdx.x & 7);
+        }
+    }
+#endif
+    const int row0 = c_rows_per_block*xrow;
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
-    const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+    const uint32_t channel_dst = shared_expert ? 0 : expert;
 
     if (token_idx >= ncols_dst) {
         return;

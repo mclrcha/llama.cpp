@@ -4,6 +4,10 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+#if defined(GGML_USE_HIP)
+#include "mmq-rdna4.cuh"
+#endif
+
 #include <climits>
 #include <cstdint>
 
@@ -587,6 +591,33 @@ void ggml_cuda_mul_mat_q(
         mmq_ids_sort_tiles<<<1, 1024, 0, stream>>>(tile_spec_d, nseams, (int) ne02, J_best, tile_spec_sorted.alloc(ntj), ntj);
         CUDA_CHECK(cudaGetLastError());
         args.tile_spec = tile_spec_sorted.get();
+    }
+
+    // This path consumes the existing compact Q8_1 columns and tile list.
+    // Keep layouts with holes, non-contiguous strides and fused epilogues on MMQ.
+    if (args.rows_inner && nonnegative_ids && !fusion && ne02 == 256 && n_expert_used == 8 &&
+            ne12 <= 1024 && ne03 == 1 && J_best == 32 && prec_src1 == GGML_PREC_Q8 &&
+            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        const dim3 block(32, 4);
+        const dim3 grid(ne01/64, ntj);
+        float * out = static_cast<float *>(args.dst);
+        if (ne00 == 2048 && ne01 == 512 && src0->type == GGML_TYPE_Q4_K) {
+            moe_q45_rdna4<block_q4_K, 2048, 512><<<grid, block, 0, stream>>>(
+                args.x, args.y, args.ids_dst, args.tile_spec, out, ne_get_rows);
+        } else if (ne00 == 2048 && ne01 == 512 && src0->type == GGML_TYPE_Q5_K) {
+            moe_q45_rdna4<block_q5_K, 2048, 512><<<grid, block, 0, stream>>>(
+                args.x, args.y, args.ids_dst, args.tile_spec, out, ne_get_rows);
+        } else if (ne00 == 512 && ne01 == 2048 && src0->type == GGML_TYPE_Q5_K) {
+            moe_q45_rdna4<block_q5_K, 512, 2048><<<grid, block, 0, stream>>>(
+                args.x, args.y, args.ids_dst, args.tile_spec, out, ne_get_rows);
+        } else if (ne00 == 512 && ne01 == 2048 && src0->type == GGML_TYPE_Q6_K) {
+            moe_q6_rdna4<<<grid, block, 0, stream>>>(args.x, args.y, args.ids_dst, args.tile_spec, out, ne_get_rows);
+        } else {
+            ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+            return;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
 #endif
 

@@ -546,11 +546,18 @@ constexpr int D  = 128;
 constexpr size_t off_W   = 0;                         // -W'   [C][D]  f16 row-major
 constexpr size_t off_Q   = off_W + C*D*2;             // gamma Q [C][D] f16 row-major
 constexpr size_t off_KT  = off_Q + C*D*2;             // Kt^T  [D][C]  f16 row-major
-constexpr size_t off_P   = off_KT + D*C*2;            // P     [C][C]  f16 row-major
-constexpr size_t off_U0  = off_P + C*C*2;             // U0^T  [D][C]  f32
+constexpr size_t off_P   = off_KT + D*C*2;            // P, lower triangle of 16x16 tiles
+constexpr size_t p_tiles = (C/16)*(C/16 + 1)/2;
+constexpr size_t off_U0  = off_P + p_tiles*16*16*2;     // U0^T  [D][C]  f32
 constexpr size_t off_G   = off_U0 + D*C*4;            // gamma_C f32
 constexpr size_t off_KT_lo = off_G + 256;            // Kt^T residual [D][C] f16
 constexpr size_t stride    = off_KT_lo + D*C*2;
+
+// The scan never reads tiles above the diagonal. Keep each diagonal tile
+// intact, including its individually masked elements.
+static __device__ __forceinline__ int p_offset(int row, int col) {
+    return (row*(row + 1)/2 + col)*16*16;
+}
 }
 
 template <int tile_mode, bool similarity>
@@ -675,13 +682,11 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
         for (int l = 0; l < tile_D::ne; ++l) {
             const int t = 16*tb + tile_D::get_i(l), s = 16*sbk + tile_D::get_j(l);
             const float decay = s <= t ? expf(sb[t] - sb[s]) : 0.0f;
-            if constexpr (tile_mode == 2) {
-                P[t*C + s] = __float2half(decay * acc_q.x[l]);
-                const float solve_decay = similarity && use_similarity ? 1.0f : decay;
-                sA[t*(C + 4) + s] = s < t ? sbeta[t] * solve_decay * acc.x[l] : 0.0f;
-            } else if (is_q) {
-                P[t*C + s] = __float2half(decay * acc.x[l]);
-            } else {
+            if ((tile_mode == 2 || is_q) && sbk <= tb) {
+                const int idx = p_offset(tb, sbk) + tile_D::get_i(l)*16 + tile_D::get_j(l);
+                P[idx] = __float2half(decay * (tile_mode == 2 ? acc_q.x[l] : acc.x[l]));
+            }
+            if (tile_mode == 2 || !is_q) {
                 const float solve_decay = similarity && use_similarity ? 1.0f : decay;
                 sA[t*(C + 4) + s] = s < t ? sbeta[t] * solve_decay * acc.x[l] : 0.0f;
             }
@@ -947,7 +952,7 @@ gated_delta_net_chunk_scan(const char * scratch, const float * curr_state, float
             }
 #pragma unroll
             for (int sb = 0; sb <= tb; ++sb) {
-                mma(O, load_A(P, C, 16*tb, 16*sb), UB[sb]);
+                mma(O, load_A(P + p_offset(tb, sb), 16, 0, 0), UB[sb]);
             }
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
@@ -1349,7 +1354,8 @@ static void ggml_cuda_op_gated_delta_net_t(
             ggml_cuda_pool_alloc<float> mid_state(ctx.pool(), keep_rs ? size_t(S_v)*S_v*H : 0);
             static const int prepare_mode = [] {
                 const char * env = getenv("GGML_HIP_GDN_PREPARE");
-                const int mode = env ? std::atoi(env) : 0;
+                // Reuse the key fragment for both products on each of the ten causal tiles.
+                const int mode = env ? std::atoi(env) : 2;
                 return mode >= 0 && mode <= 2 ? mode : 0;
             }();
             static const bool similarity = [] {

@@ -15,6 +15,80 @@
 #include <cctype>
 #include <cstring>
 
+#if defined(GGML_USE_HIP)
+// Qwen4 prefill router [2048, 256]. The FP32 GEMM selected by the library can
+// change between launches of the server. Tiny differences in this reduction
+// can change the selected experts. Keep a fixed order for every output,
+// matching the 64-token panels of the reference RDNA4 GEMM.
+static __global__ void __launch_bounds__(64) router_prefill_rdna4(
+        const float4 * __restrict__ weights, const float4 * __restrict__ input, float * __restrict__ dst, int n) {
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.x * 32;
+    const int token0 = blockIdx.y * 64;
+    // Rotate each token panel by 64 elements, wrapping around after all 2048.
+    const int offset = token0 % 2048;
+    const int lane = tid % 8;
+    __shared__ float w[32][32 + 4];
+    __shared__ float x[32][64 + 4];
+    float sum[4][8] = {};
+#pragma unroll 1
+    for (int base = 0; base < 2048; base += 32) {
+        const int col = ((base + offset) % 2048)/4 + lane;
+        float4 wv[4], xv[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wv[i] = weights[(row0 + tid/8 + i*8)*512 + col];
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int token = token0 + tid/8 + i*8;
+            xv[i] = token < n ? input[size_t(token)*512 + col] : float4{};
+        }
+        if (base > 0) {
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = tid/8 + i*8;
+            w[4*lane + 0][r] = wv[i].x;
+            w[4*lane + 1][r] = wv[i].y;
+            w[4*lane + 2][r] = wv[i].z;
+            w[4*lane + 3][r] = wv[i].w;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = tid/8 + i*8;
+            x[4*lane + 0][r] = xv[i].x;
+            x[4*lane + 1][r] = xv[i].y;
+            x[4*lane + 2][r] = xv[i].z;
+            x[4*lane + 3][r] = xv[i].w;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float val = x[k][tid/4 + j*16];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sum[j][i] = fmaf(w[k][tid%4 + i*4], val, sum[j][i]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int token = token0 + tid/4 + j*16;
+        if (token < n) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dst[256*token + row0 + tid%4 + i*4] = sum[j][i];
+            }
+        }
+    }
+}
+#endif
+
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
         const void ** ptrs_src, void ** ptrs_dst,
@@ -239,6 +313,25 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // broadcast factors
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
+
+#if defined(GGML_USE_HIP)
+    if constexpr (compute_type == GGML_TYPE_F32) {
+        static const bool enabled = [] {
+            const char * value = getenv("GGML_HIP_PREFILL_ROUTER");
+            return !value || std::atoi(value) != 0;
+        }();
+        if (enabled && ne10 == 2048 && ne01 == 256 && ne11 >= 32 && ne11 <= 65535*64 &&
+                ne12 == 1 && ne13 == 1 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                s01 == 2048 && s11 == 2048 && ldc == 256 && ggml_cuda_is_aligned(src0, alignof(float4)) &&
+                ggml_cuda_is_aligned(src1, alignof(float4)) && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) &&
+                std::strstr(src0->name, "ffn_gate_inp.weight")) {
+            router_prefill_rdna4<<<dim3(8, (ne11 + 63)/64), 64, 0, main_stream>>>(
+                (const float4 *) src0_ptr, (const float4 *) src1_ptr, (float *) dst_ptr, ne11);
+            CUDA_CHECK(cudaGetLastError());
+            return false;
+        }
+    }
+#endif
 
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,

@@ -4715,6 +4715,25 @@ struct test_gdn_gates : public test_case {
     }
 };
 
+struct test_qwen4_prefill_router : public test_case {
+    const int64_t tokens;
+    const bool strided;
+
+    test_qwen4_prefill_router(int64_t tokens, bool strided) : tokens(tokens), strided(strided) {}
+    std::string op_desc(ggml_tensor *) override { return "QWEN4_PREFILL_ROUTER"; }
+    std::string vars() override { return VARS_TO_STR2(tokens, strided); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 256);
+        ggml_set_name(w, "blk.0.ffn_gate_inp.weight");
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, strided ? 2064 : 2048, tokens);
+        if (strided) {
+            x = ggml_view_2d(ctx, x, 2048, tokens, x->nb[1], 0);
+        }
+        return ggml_mul_mat(ctx, w, x);
+    }
+};
+
 struct test_mmq_down_ids : public test_case {
     const bool different;
 
@@ -4974,6 +4993,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
     }
+
+    for (int64_t tokens : {31, 32, 33, 130, 1024}) {
+        test_cases.emplace_back(new test_qwen4_prefill_router(tokens, false));
+    }
+    test_cases.emplace_back(new test_qwen4_prefill_router(128, true));
 
     for (bool different : {false, true}) {
         test_cases.emplace_back(new test_mmq_down_ids(different));

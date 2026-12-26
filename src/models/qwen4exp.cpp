@@ -532,7 +532,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, inpL);
 
     // the QSA layers share one set of k-pool inputs
-    // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_idx && hparams.indexer_kpool > 0) {
         inp_kpool = build_inp_kpool(mctx_hyb);
@@ -910,7 +909,7 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens] or I32 [begin, end) per token
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -926,6 +925,13 @@ public:
     uint32_t n_group = 0; // see sel_group
 };
 
+static ggml_tensor * qsa_indexer_ranges(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k,
+                                        ggml_tensor * weights, ggml_tensor * ranges) {
+    ggml_tensor * args[] = { q, k, weights, ranges };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, k->ne[2], q->ne[2], 1, 1, args, 4,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_indexer_ranges"));
+}
+
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
@@ -939,7 +945,29 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // Visible pools are contiguous in sequence order. Only upload the two bounds if every QSA layer supports them.
+    static const bool ranges = [] {
+        const char * value = std::getenv("LLAMA_QSA_RANGES");
+        return !value || std::atoi(value) != 0;
+    }();
+    if (ranges && cparams.offload_kqv && n_tokens >= 8 && hparams.indexer_n_head == 4 && hparams.indexer_head_size == 128) {
+        auto * bounds = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
+        auto * probe = qsa_indexer_ranges(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 128, 4, n_tokens),
+                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 128, 1, n_pool), ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 4, n_tokens), bounds);
+        bool supported = true;
+        for (int il = 0; il < n_layer && supported; ++il) {
+            if (hparams.dsv4_compress_ratios[il]) {
+                auto * dev = model.dev_layer(il);
+                supported = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_supports_op(dev, probe);
+            }
+        }
+        if (supported) {
+            inp->pool_mask = bounds;
+        }
+    }
+    if (!inp->pool_mask) {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    }
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -1158,7 +1186,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    ggml_tensor * score = inp_kpool->pool_mask->type == GGML_TYPE_I32 ?
+        qsa_indexer_ranges(ctx0, q, pooled, weights, inp_kpool->pool_mask) :
+        ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
@@ -1197,9 +1227,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
-        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
-        cb(sel, "indexer_sel", il);
-
         return sel;
     }
 
@@ -1329,8 +1356,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
+    } else if (sel->op == GGML_OP_TOP_K_MASK && sel->src[2] && sel->src[2]->op == GGML_OP_CUSTOM &&
+               k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && k->ne[3] == 1 && q->ne[3] == 1 &&
+               sel->ne[0] == k->ne[2] && sel->ne[1] == q->ne[2] &&
+               cparams.flash_attn && !cparams.auto_ftkm && q->ne[2] >= 512 && k->ne[2] >= 131072) {
+        // A dense mask at 300k would reserve 586 MiB even when fused into a bitmap.
+        // Keep the full set of keys for each query, but materialize only part of the mask at a time.
+        const int64_t nt = q->ne[2];
+        const int64_t step = GGML_PAD((nt + 1)/2, 16);
+        for (int64_t start = 0; start < nt; start += step) {
+            const int64_t len = std::min(nt - start, step);
+            auto slice = [&](ggml_tensor * t) {
+                return ggml_view_2d(ctx0, t, t->ne[0], len, t->nb[1], start*t->nb[1]);
+            };
+            ggml_tensor * part = ggml_top_k_mask(ctx0, sel->src[0], slice(sel->src[1]), slice(sel->src[2]),
+                                                 sel->src[3], slice(sel->src[4]));
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, part, il});
+            cb(part, "indexer_sel", il);
+            ggml_tensor * query = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], len, q->nb[1], q->nb[2], start*q->nb[2]);
+            part = ggml_reshape_4d(ctx0, part, part->ne[0], len, 1, 1);
+            cb(part, "kq_mask_qsa", il);
+            auto * out = build_attn_mha(query, k, v, part, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+            ggml_build_forward_expand(gf, out);
+            cur = cur ? ggml_concat(ctx0, cur, out, 1) : out;
+        }
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view
+        if (sel->op == GGML_OP_TOP_K_MASK) {
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+            cb(sel, "indexer_sel", il);
+        }
         const int64_t n_stream = k->ne[3];
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
@@ -1410,6 +1465,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     if (inp == nullptr) {
         // no memory: the selection is the mask over the tokens of the ubatch, padded to n_kv
         GGML_ASSERT(sel != nullptr);
+        if (sel->op == GGML_OP_TOP_K_MASK) {
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+            cb(sel, "indexer_sel", il);
+        }
         const int64_t n_kv_pad = sel->ne[0] - Kcur->ne[2];
         Kcur = ggml_pad(ctx0, Kcur, 0, 0, n_kv_pad, 0);
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
@@ -1597,6 +1656,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // Place the shared gate beside the router so the RDNA4 backend can evaluate both in one launch.
+    ggml_tensor * shared_gate = nullptr;
+    static const bool early_gate = [] {
+        const char * value = std::getenv("LLAMA_MOE_EARLY_GATE");
+        return !value || std::atoi(value) != 0;
+    }();
+    if (early_gate && cur->ne[1] <= 4 && n_embd == 2048 && n_expert == 256 &&
+            model.layers[il].ffn_up_shexp && model.layers[il].ffn_gate_inp_shexp) {
+        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        ggml_build_forward_expand(gf, shared_gate);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1623,7 +1694,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        if (!shared_gate) {
+            shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        }
         cb(shared_gate, "shared_expert_gate", il);
 
         shared_gate = ggml_sigmoid(ctx0, shared_gate);

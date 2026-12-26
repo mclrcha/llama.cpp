@@ -401,7 +401,7 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, bool ranges = false>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -551,10 +551,49 @@ static __global__ void lightning_indexer_kernel_tile(
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            if constexpr (ranges) {
+                const int32_t * range = (const int32_t *) m_base;
+                dst_base[i_kv] = score[j] + (i_kv >= range[0] && i_kv < range[1] ? 0.0f : -INFINITY);
+            } else {
+                dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            }
         }
     }
 }
+
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_indexer_ranges_supported(const ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    if (!q || !k || !w || !m || dst->type != GGML_TYPE_F32 || !ggml_is_matrix(dst) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t n = dst->ne[1];
+    return n >= LIGHTNING_INDEXER_TILE_TOKENS && n <= 65535 && dst->ne[0] > 0 && dst->ne[0] <= INT_MAX - 64 &&
+        q->type == GGML_TYPE_F32 && q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] == n && q->ne[3] == 1 &&
+        k->type == GGML_TYPE_F32 && k->ne[0] == 128 && k->ne[1] == 1 && k->ne[2] == dst->ne[0] && k->ne[3] == 1 &&
+        w->type == GGML_TYPE_F32 && w->ne[0] == 4 && w->ne[1] == n && ggml_is_matrix(w) &&
+        m->type == GGML_TYPE_I32 && m->ne[0] == 2 && m->ne[1] == n && ggml_is_matrix(m) &&
+        ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(w) && ggml_is_contiguous(m);
+}
+
+void ggml_cuda_indexer_ranges(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_indexer_ranges_supported(dst));
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    const dim3 grid((dst->ne[0] + 63)/64, (dst->ne[1] + LIGHTNING_INDEXER_TILE_TOKENS - 1)/LIGHTNING_INDEXER_TILE_TOKENS);
+    lightning_indexer_kernel_tile<8, 64, 128, 4, GGML_TYPE_F32, true><<<grid, dim3(32, 8), 0, ctx.stream()>>>(
+        (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,
+        (float *) dst->data, 1, dst->ne[1], dst->ne[0], dst->nb[1], dst->nb[2], dst->nb[3],
+        q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], w->nb[1], w->nb[2], w->nb[3],
+        m->nb[1], m->nb[2], m->nb[3], 1);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
 
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \

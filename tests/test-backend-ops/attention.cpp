@@ -958,6 +958,41 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+struct test_lightning_indexer_ranges : public test_lightning_indexer {
+    test_lightning_indexer_ranges(int64_t n, int64_t tokens) :
+        test_lightning_indexer(128, 4, n, tokens, 1, 1, GGML_TYPE_F32) {}
+
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+    std::string op_desc(ggml_tensor *) override { return "LIGHTNING_INDEXER_RANGES"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb);
+        auto * k = ggml_new_tensor_3d(ctx, type_K, hsk, 1, kv);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nb);
+        auto * m = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, nb);
+        ggml_set_name(m, "ranges");
+        ggml_tensor * args[] = { q, k, w, m };
+        return ggml_custom_4d(ctx, GGML_TYPE_F32, kv, nb, 1, 1, args, 4,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_indexer_ranges"));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ranges") == 0) {
+                std::vector<int32_t> bounds(2*nb);
+                for (int i = 0; i < nb; ++i) {
+                    // Empty, full, a single cell, and ranges with a nonzero start.
+                    bounds[2*i]     = i%4 < 2 ? 0 : i%4 == 2 ? kv - 1 : kv/3;
+                    bounds[2*i + 1] = i%4 == 0 ? 0 : i%4 == 3 ? kv - 1 : kv;
+                }
+                ggml_backend_tensor_set(t, bounds.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // A strided view of the pooled half of each Qwen4 indexer cache row.
 struct test_lightning_indexer_gather : public test_lightning_indexer {
     test_lightning_indexer_gather(int64_t n, int64_t tokens) :
@@ -2327,6 +2362,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer_gather(1089, n));
     }
     test_cases.emplace_back(new test_lightning_indexer_gather(16448, 4));
+    for (const int n : { 8, 17, 128 }) {
+        for (const int kv : { 63, 64, 1089, 16448 }) {
+            test_cases.emplace_back(new test_lightning_indexer_ranges(kv, n));
+        }
+    }
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
             for (int nh : { 4, 16, 32, 64 }) {

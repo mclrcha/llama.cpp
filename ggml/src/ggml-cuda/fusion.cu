@@ -1641,6 +1641,41 @@ static bool ggml_cuda_gdn_gates_nodes(const ggml_cgraph * graph, int i, const gg
     return false;
 }
 
+// A single projection supplies strided beta and alpha views in Qwen4.
+static int ggml_cuda_try_packed_gates(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    const auto * add = graph->nodes[i];
+    if (add->ne[0] != 32 || !ggml_is_matrix(add) || add->ne[1] > INT_MAX/64 || i+4 >= graph->n_nodes) { return 0; }
+    const ggml_op ops[] = {GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY};
+    const int outputs[] = {i+2, i+3, i+4};
+    if (!ggml_can_fuse_subgraph(graph, i, 5, ops, outputs, 3)) { return 0; }
+    const auto * softplus = graph->nodes[i+1];
+    auto * gate = graph->nodes[i+2];
+    auto * beta = graph->nodes[i+4];
+    if (softplus->src[0] != add || ggml_get_unary_op(softplus) != GGML_UNARY_OP_SOFTPLUS ||
+            gate->src[0] != softplus || graph->nodes[i+3]->src[0] != gate ||
+            ggml_get_unary_op(beta) != GGML_UNARY_OP_SIGMOID) { return 0; }
+    const auto * a = add->src[0];
+    const auto * b = beta->src[0];
+    if (a->op != GGML_OP_VIEW || b->op != GGML_OP_VIEW || a->src[0] != b->src[0] ||
+            a->nb[0] != sizeof(float) || a->nb[1] != 64*sizeof(float) ||
+            b->ne[0] != 1 || b->ne[1] != 32 || b->ne[2] != add->ne[1] || b->ne[3] != 1 ||
+            b->nb[1] != sizeof(float) || b->nb[2] != 64*sizeof(float) ||
+            !ggml_are_same_shape(a, gate) || !ggml_are_same_shape(b, beta) ||
+            add->src[1]->ne[0] != 32 || !ggml_is_vector(add->src[1]) ||
+            gate->src[1]->ne[0] != 32 || !ggml_is_vector(gate->src[1])) { return 0; }
+    for (const ggml_tensor * t : {add->src[0], beta->src[0], add->src[1], gate->src[1], gate, beta}) {
+        if (t->type != GGML_TYPE_F32 || !t->buffer || t->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
+                (t != a && t != b && !ggml_is_contiguous(t))) { return 0; }
+    }
+    const int writes[] = {i+2, i+4};
+    const uintptr_t g = reinterpret_cast<uintptr_t>(gate->data);
+    const uintptr_t b_out = reinterpret_cast<uintptr_t>(beta->data);
+    if ((g < b_out + ggml_nbytes(beta) && b_out < g + ggml_nbytes(gate)) ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, i, 5, writes, 2, nullptr, true)) { return 0; }
+    ggml_cuda_gdn_packed_gates(ctx, add, gate, beta);
+    return 4;
+}
+
 static int ggml_cuda_try_gdn_gates(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     static const int mode = [] {
         const char * value = getenv("GGML_HIP_GDN_GATES");
@@ -1649,6 +1684,7 @@ static int ggml_cuda_try_gdn_gates(ggml_backend_cuda_context & ctx, ggml_cgraph 
     if (!mode || ctx.curr_stream_no != 0 || !ctx.mmvq_cache.enabled ||
             !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) { return 0; }
     const auto * first = graph->nodes[i];
+    if (first->op == GGML_OP_ADD) { return ggml_cuda_try_packed_gates(ctx, graph, i); }
     if (first->op != GGML_OP_MUL_MAT) { return 0; }
     const bool q8 = mode >= 2 && first->src[0]->type == GGML_TYPE_Q8_0 &&
         first->src[0]->ne[0] == 5120 && first->ne[0] == 48;
@@ -1986,6 +2022,22 @@ static int ggml_cuda_try_residual_rms(ggml_backend_cuda_context & ctx, ggml_cgra
 #endif
 
 #if defined(GGML_USE_HIP)
+static bool ggml_cuda_hc_rms_enabled(const ggml_backend_cuda_context & ctx) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_HIP_HC_RMS");
+        return !v || std::atoi(v) != 0;
+    }();
+    return enabled && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc);
+}
+
+// Qwen4 Z can be a strided slice of QKVZ. Each token still holds a contiguous set of 32 heads.
+static bool ggml_cuda_qwen4_gate(const ggml_tensor * gate) {
+    return gate->ne[0] == 128 && gate->ne[1] == 32 && gate->ne[3] == 1 &&
+           gate->nb[0] == sizeof(float) && gate->nb[1] == 128*sizeof(float) &&
+           gate->nb[2] >= 4096*sizeof(float) && gate->nb[2] % sizeof(float4) == 0 &&
+           ggml_cuda_is_aligned(gate, sizeof(float4));
+}
+
 static int ggml_cuda_try_norm_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     static const bool enabled = [] {
         const char * value = getenv("GGML_HIP_GDN_NORM_GATE");
@@ -1999,20 +2051,21 @@ static int ggml_cuda_try_norm_gate(ggml_backend_cuda_context & ctx, ggml_cgraph 
     int u = i+2;
     while (u < graph->n_nodes && ggml_cuda_is_view_or_noop(graph->nodes[u]) && u-i <= 4) { ++u; }
     if (u+1 >= graph->n_nodes || u-i > 4) { return 0; }
-    auto * silu = graph->nodes[u];
+    auto * activation = graph->nodes[u];
     auto * dst = graph->nodes[u+1];
-    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
-            dst->op != GGML_OP_MUL || dst->src[0] != mul || dst->src[1] != silu) { return 0; }
+    const bool sigmoid = activation->op == GGML_OP_UNARY && ggml_get_unary_op(activation) == GGML_UNARY_OP_SIGMOID;
+    if (activation->op != GGML_OP_UNARY || (!sigmoid && ggml_get_unary_op(activation) != GGML_UNARY_OP_SILU) ||
+            dst->op != GGML_OP_MUL || dst->src[0] != mul || dst->src[1] != activation) { return 0; }
     const auto * x = norm->src[0];
     const auto * weight = mul->src[1];
-    const auto * gate = silu->src[0];
+    const auto * gate = activation->src[0];
     if (x->ne[0] != 128 || x->ne[1] < 1 || x->ne[1] > 64 || x->ne[2] < 1 || x->ne[2] > 8 || x->ne[3] != 1 ||
             ggml_nelements(weight) != 128 || weight->ne[0] != 128 || !ggml_are_same_shape(x, gate) ||
             !ggml_are_same_shape(x, dst)) { return 0; }
     for (const ggml_tensor * t : {x, weight, gate, static_cast<const ggml_tensor *>(norm),
-            static_cast<const ggml_tensor *>(mul), static_cast<const ggml_tensor *>(silu), static_cast<const ggml_tensor *>(dst)}) {
+            static_cast<const ggml_tensor *>(mul), static_cast<const ggml_tensor *>(activation), static_cast<const ggml_tensor *>(dst)}) {
         if (!t->buffer || t->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
-                t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) { return 0; }
+                t->type != GGML_TYPE_F32 || !(sigmoid && t == gate ? ggml_cuda_qwen4_gate(gate) : ggml_is_contiguous(t))) { return 0; }
     }
     const int nodes[] = {i,i+1,u,u+1}, output = u+1;
     const ggml_op ops[] = {GGML_OP_RMS_NORM,GGML_OP_MUL,GGML_OP_UNARY,GGML_OP_MUL};
@@ -2022,7 +2075,7 @@ static int ggml_cuda_try_norm_gate(ggml_backend_cuda_context & ctx, ggml_cgraph 
         return ap < bp+ggml_nbytes(b) && bp < ap+ggml_nbytes(a);
     };
     if (overlaps(norm,gate) || overlaps(mul,gate) || overlaps(norm,weight) || overlaps(dst,weight) ||
-            (overlaps(dst,x) && dst->data != x->data) || (overlaps(dst,gate) && dst->data != gate->data)) { return 0; }
+            (overlaps(dst,x) && dst->data != x->data) || (overlaps(dst,gate) && (dst->data != gate->data || !ggml_is_contiguous(gate)))) { return 0; }
     static const bool quantize = [] {
         const char * v = getenv("GGML_HIP_GDN_NORM_QUANT"); return !v || std::atoi(v) != 0;
     }();
@@ -2066,7 +2119,7 @@ static int ggml_cuda_try_norm_gate(ggml_backend_cuda_context & ctx, ggml_cgraph 
 #endif
 
 #if defined(GGML_USE_HIP)
-// Prefill GDN output: rms_norm(x)*w * silu(z) -> reshape -> matmul. One kernel writes the q8_1 or f16 input directly,
+// Prefill GDN output: rms_norm(x)*w * activation(z) -> reshape -> matmul. One kernel writes the q8_1 or f16 input directly,
 // bit identical to the unfused norm, gated op and quantization. GGML_HIP_PREFILL_NORM_GATE=0 disables it.
 static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     static const bool enabled = [] {
@@ -2087,22 +2140,24 @@ static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml
         break;
     }
     if (u+1 >= graph->n_nodes || u-i > 6) { return 0; }
-    auto * silu = graph->nodes[u];
+    auto * activation = graph->nodes[u];
     auto * dst  = graph->nodes[u+1];
-    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
-            dst->op != GGML_OP_MUL || dst->src[0] != mul || dst->src[1] != silu) { return 0; }
+    const bool sigmoid = activation->op == GGML_OP_UNARY && ggml_get_unary_op(activation) == GGML_UNARY_OP_SIGMOID;
+    if (activation->op != GGML_OP_UNARY || (!sigmoid && ggml_get_unary_op(activation) != GGML_UNARY_OP_SILU) ||
+            dst->op != GGML_OP_MUL || dst->src[0] != mul || dst->src[1] != activation) { return 0; }
     const auto * x      = norm->src[0];
     const auto * weight = mul->src[1];
-    const auto * gate   = silu->src[0];
+    const auto * gate   = activation->src[0];
     // z reaches the SiLU as a reshape or (upstream #32102) an offset 0 view of the gate projection; contiguity is checked below
+    if (sigmoid && gate_mm) { return 0; }
     if (gate_mm && gate != gate_mm && !((gate->op == GGML_OP_RESHAPE || (gate->op == GGML_OP_VIEW && gate->view_offs == 0)) &&
             gate->src[0] == gate_mm && gate->data == gate_mm->data)) { return 0; }
     if (x->ne[0] != 128 || x->ne[1] < 1 || x->ne[2] < 64 || x->ne[3] != 1 || weight->ne[0] != 128 || ggml_nelements(weight) != 128 ||
             !ggml_are_same_shape(x, gate) || !ggml_are_same_shape(x, dst)) { return 0; }
     for (const ggml_tensor * t : {x, weight, gate, static_cast<const ggml_tensor *>(norm), static_cast<const ggml_tensor *>(mul),
-            static_cast<const ggml_tensor *>(silu), static_cast<const ggml_tensor *>(dst)}) {
+            static_cast<const ggml_tensor *>(activation), static_cast<const ggml_tensor *>(dst)}) {
         if (!t->buffer || t->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
-                t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) { return 0; }
+                t->type != GGML_TYPE_F32 || !(sigmoid && t == gate ? ggml_cuda_qwen4_gate(gate) : ggml_is_contiguous(t))) { return 0; }
     }
     int next = u+2;
     while (next < graph->n_nodes && next-u <= 4 && ggml_cuda_is_view_or_noop(graph->nodes[next])) { ++next; }
@@ -2117,6 +2172,7 @@ static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml
             mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || !ggml_is_contiguous(src1) ||
             !ggml_is_quantized(w->type)) { return 0; }
     const bool mmq = ggml_cuda_should_use_mmq(w, cc, src1->ne[1], 0);
+    if (sigmoid && (!mmq || w->type != GGML_TYPE_Q8_0)) { return 0; }
     if (mmq) {
         if (!quantize_mmq_norm_gate_supported(w->type)) { return 0; }
     } else {
@@ -2134,7 +2190,13 @@ static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml
     }
     std::vector<int> selected;
     std::vector<ggml_op> operations;
-    for (int j = i; j <= next; ++j) { selected.push_back(j); operations.push_back(graph->nodes[j]->op); }
+    for (int j = i; j <= next; ++j) {
+        // QKVZ is an external input. Its Z views need no computation and must remain external
+        // to the subgraph, just like the strided input of the decode fusion.
+        if (sigmoid && j > i+1 && j < u && graph->nodes[j]->op == GGML_OP_VIEW) { continue; }
+        selected.push_back(j);
+        operations.push_back(graph->nodes[j]->op);
+    }
     if (!ggml_can_fuse_subgraph_ext(graph, selected.data(), int(selected.size()), operations.data(), &next, 1)) { return 0; }
     if (gate_mm) {
         // The gate projection cannot read an intermediate that this fusion omits.
@@ -2166,7 +2228,7 @@ static int ggml_cuda_try_prefill_norm_gate(ggml_backend_cuda_context & ctx, ggml
     ggml_cuda_pool_alloc<char> quantized(ctx.pool(), ggml_cuda_mul_mat_q_src1_nbytes(w, src1));
     quantize_mmq_norm_gate_cuda(static_cast<const float *>(x->data), static_cast<const float *>(weight->data),
         static_cast<const float *>(gate->data), ggml_get_op_params_f32(norm, 0), quantized.get(), w->type,
-        int(x->ne[1]), int(x->ne[2]), ctx.stream());
+        int(x->ne[1]), int(x->ne[2]), ctx.stream(), sigmoid ? gate->nb[2]/sizeof(float) : 0);
     ggml_cuda_mul_mat_q(ctx, w, src1, nullptr, mm, nullptr, nullptr, nullptr, quantized.get());
     return next - i;
 }
@@ -4614,9 +4676,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
 #if defined(GGML_USE_HIP)
-        static const bool hc_rms = [] { const char * v = getenv("GGML_HIP_HC_RMS"); return !v || std::atoi(v) != 0; }();
         ggml_tensor * post = cgraph->nodes[i + 2];
-        if (hc_rms && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+        if (ggml_cuda_hc_rms_enabled(*cuda_ctx) &&
                 !post->src[3] && post->type == GGML_TYPE_F32 && post->src[0]->type == GGML_TYPE_F32 &&
                 post->src[1]->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
                 post->ne[0] == 2048 && post->ne[1] == 4 &&
@@ -4674,6 +4735,21 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
             ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+#if defined(GGML_USE_HIP)
+            // hc_post_rms_rdna4 reads both the per-token projection and the pre-sigmoid
+            // gate from multiple workgroups. Keep them live until the normalization output.
+            auto * post = cgraph->nodes[i];
+            if (post->op == GGML_OP_DSV4_HC_POST && i+2 < cgraph->n_nodes && !post->src[3] &&
+                    post->ne[0] == 2048 && post->ne[1] == 4 && post->type == GGML_TYPE_F32 &&
+                    post->src[2]->op == GGML_OP_SCALE && post->src[2]->src[0]->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(post->src[2]->src[0]) == GGML_UNARY_OP_SIGMOID &&
+                    cgraph->nodes[i+1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i+1]->src[0] == post &&
+                    cgraph->nodes[i+2]->op == GGML_OP_MUL && cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
+                    ggml_cuda_hc_rms_enabled(*cuda_ctx)) {
+                params->add_alloc_dep(params->user_data, post->src[0], cgraph->nodes[i+2]);
+                params->add_alloc_dep(params->user_data, post->src[2]->src[0]->src[0], cgraph->nodes[i+2]);
+            }
+#endif
         }
         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {

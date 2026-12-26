@@ -1429,7 +1429,7 @@ void ggml_cuda_op_residual_rms(ggml_backend_cuda_context & ctx, ggml_tensor * ad
 #if defined(GGML_USE_HIP)
 template<bool quantize>
 static __global__ void rms_norm_gate_128_f32(const float * x, const float * weight,
-        const float * gate, float * dst, float eps, block_q8_1 * quantized) {
+        const float * gate, float * dst, float eps, block_q8_1 * quantized, size_t sigmoid_stride) {
     const int tid = threadIdx.x, offset = blockIdx.x * 128;
     float tmp = 0.0f;
     if (tid < 128) { const float v = x[offset + tid]; tmp += v * v; }
@@ -1438,14 +1438,15 @@ static __global__ void rms_norm_gate_128_f32(const float * x, const float * weig
     const float scale = rsqrtf(tmp / 128 + eps);
     if (tid < 128) {
         const float normalized = scale * x[offset + tid] * weight[tid];
-        const float g = gate[offset + tid];
-        const float silu = g / (1.0f + expf(-g));
+        const size_t z = sigmoid_stride ? (blockIdx.x/32)*sigmoid_stride + (blockIdx.x%32)*128 : offset;
+        const float g = gate[z + tid];
+        const float activation = (sigmoid_stride ? 1.0f : g) / (1.0f + expf(-g));
         float value;
         {
 #pragma clang fp contract(off)
             // Keep the product rounded: otherwise it can contract into the first addition of the Q8_1 sum below
             // (Q4_K/Q5_K mat-vec kernels read that sum).
-            value = normalized * silu;
+            value = normalized * activation;
         }
         dst[offset + tid] = value;
         if constexpr (quantize) {
@@ -1467,7 +1468,8 @@ void ggml_cuda_op_rms_norm_gate_128(ggml_backend_cuda_context & ctx, const ggml_
         ggml_cuda_kernel_launch(rms_norm_gate_128_f32<decltype(flag)::value>, params,
             static_cast<const float *>(norm->src[0]->data), static_cast<const float *>(weight->data),
             static_cast<const float *>(gate->data), static_cast<float *>(dst->data), ggml_get_op_params_f32(norm, 0),
-            static_cast<block_q8_1 *>(quantized));
+            static_cast<block_q8_1 *>(quantized),
+            ggml_get_unary_op(dst->src[1]) == GGML_UNARY_OP_SIGMOID ? gate->nb[2]/sizeof(float) : 0);
     };
     if (quantized) { launch(std::true_type{}); } else { launch(std::false_type{}); }
 }

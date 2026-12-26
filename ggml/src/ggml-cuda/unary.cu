@@ -100,6 +100,30 @@ static __device__ __forceinline__ float op_softplus(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
+#if defined(GGML_USE_HIP)
+static __global__ void gdn_packed_gates(const float * alpha, const float * b, const float * dt, const float * a,
+        float * gate, float * beta, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int h = i % 32;
+    const int j = (i / 32)*64 + h;
+    gate[i] = op_softplus(alpha[j] + dt[h]) * a[h];
+    beta[i] = op_sigmoid(b[j]);
+}
+
+void ggml_cuda_gdn_packed_gates(ggml_backend_cuda_context & ctx, const ggml_tensor * add,
+        ggml_tensor * gate, ggml_tensor * beta) {
+    const int n = ggml_nelements(gate);
+    gdn_packed_gates<<<(n + 127)/128, 128, 0, ctx.stream()>>>(
+        (const float *) add->src[0]->data, (const float *) beta->src[0]->data,
+        (const float *) add->src[1]->data, (const float *) gate->src[1]->data,
+        (float *) gate->data, (float *) beta->data, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 static __device__ __forceinline__ float op_elu(float x) {
     return (x > 0.f) ? x : expm1f(x);
 }

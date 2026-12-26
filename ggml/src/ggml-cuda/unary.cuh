@@ -94,6 +94,9 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
 #if defined(GGML_USE_HIP)
+void ggml_cuda_gdn_packed_gates(ggml_backend_cuda_context & ctx, const ggml_tensor * add,
+        ggml_tensor * gate, ggml_tensor * beta);
+
 // dst = op(x) * g (op SILU or SIGMOID, nc values per row, row strides o0/o1 in floats) plus the Q8_1 copy of dst seen as
 // nrows_K rows of K values, as quantize_q8_1 writes it for the matrix-vector product. x_inner > 0: each x row is a view
 // of pieces of x_inner contiguous values x_s_inner floats apart.

@@ -4715,15 +4715,38 @@ struct test_gdn_gates : public test_case {
     }
 };
 
-// GDN output of a prefill: rms_norm(x)*w * silu(z), reshaped to the input of the output projection.
+struct test_gdn_packed_gates : public test_case {
+    const int64_t tokens;
+    const bool external;
+
+    test_gdn_packed_gates(int64_t tokens, bool external) : tokens(tokens), external(external) {}
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "GDN_PACKED_GATES"; }
+    std::string vars() override { return VARS_TO_STR2(tokens, external); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, tokens);
+        const size_t stride = ba->nb[1];
+        auto * alpha = ggml_view_3d(ctx, ba, 32, tokens, 1, stride, tokens*stride, 32*sizeof(float));
+        auto * beta = ggml_view_4d(ctx, ba, 1, 32, tokens, 1, sizeof(float), stride, tokens*stride, 0);
+        auto * biased = ggml_add(ctx, alpha, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32));
+        auto * gate = ggml_mul(ctx, ggml_softplus(ctx, biased), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32));
+        auto * out = ggml_concat(ctx, ggml_reshape_4d(ctx, gate, 1, 32, tokens, 1), ggml_sigmoid(ctx, beta), 1);
+        return external ? ggml_concat(ctx, out, ggml_reshape_4d(ctx, biased, 1, 32, tokens, 1), 1) : out;
+    }
+};
+
+// GDN output norm and gate, reshaped to the input of the output projection.
 struct test_prefill_norm_gate : public test_case {
     const ggml_type type;
     const int64_t heads, tokens, m;
-    const bool external, gate_proj, gate_dep;
-    test_prefill_norm_gate(ggml_type type, int64_t heads, int64_t tokens, int64_t m, bool external = false, bool gate_proj = false, bool gate_dep = false)
-        : type(type), heads(heads), tokens(tokens), m(m), external(external), gate_proj(gate_proj), gate_dep(gate_dep) {}
+    const bool external, gate_proj, gate_dep, strided_sigmoid;
+    test_prefill_norm_gate(ggml_type type, int64_t heads, int64_t tokens, int64_t m, bool external = false,
+                           bool gate_proj = false, bool gate_dep = false, bool strided_sigmoid = false)
+        : type(type), heads(heads), tokens(tokens), m(m), external(external), gate_proj(gate_proj),
+          gate_dep(gate_dep), strided_sigmoid(strided_sigmoid) {}
     bool run_whole_graph() override { return true; }
-    std::string op_desc(ggml_tensor *) override { return "PREFILL_NORM_GATE"; }
+    std::string op_desc(ggml_tensor *) override { return strided_sigmoid ? "QWEN4_NORM_GATE" : "PREFILL_NORM_GATE"; }
     std::string vars() override { return VARS_TO_STR7(type, heads, tokens, m, external, gate_proj, gate_dep); }
     double max_nmse_err() override { return 5e-4; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -4731,7 +4754,12 @@ struct test_prefill_norm_gate : public test_case {
         auto * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
         auto * norm = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
         ggml_tensor * z;
-        if (gate_proj) {
+        if (strided_sigmoid) {
+            const int64_t width = 128*heads;
+            auto * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*width, tokens);
+            auto * slice = ggml_view_2d(ctx, qkvz, width, tokens, qkvz->nb[1], 2*width*sizeof(float));
+            z = ggml_view_3d(ctx, slice, 128, heads, tokens, 128*sizeof(float), slice->nb[1], 0);
+        } else if (gate_proj) {
             // Gate projection between the norm and the SiLU in graph order, as in the dense model.
             auto * inp = gate_dep ? ggml_reshape_2d(ctx, norm, 128*heads, tokens) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, tokens);
             auto * wz  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, inp->ne[0], 128*heads);
@@ -4740,7 +4768,7 @@ struct test_prefill_norm_gate : public test_case {
             z = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, heads, tokens);
         }
         auto * weight = ggml_new_tensor_2d(ctx, type, 128*heads, m);
-        auto * gated = ggml_mul(ctx, norm, ggml_silu(ctx, z));
+        auto * gated = ggml_mul(ctx, norm, strided_sigmoid ? ggml_sigmoid(ctx, z) : ggml_silu(ctx, z));
         auto * out = ggml_mul_mat(ctx, weight, ggml_reshape_2d(ctx, gated, 128*heads, tokens));
         if (external) {
             out = ggml_concat(ctx, out, ggml_reshape_2d(ctx, gated, 128*heads, tokens), 0);
@@ -4877,6 +4905,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // Prefill GDN output norm/gate fused into the MMQ input quantization.
+    for (int64_t tokens : {1, 4, 8, 64, 127, 1024}) {
+        for (bool external : {false, true}) {
+            test_cases.emplace_back(new test_gdn_packed_gates(tokens, external));
+            test_cases.emplace_back(new test_prefill_norm_gate(GGML_TYPE_Q8_0, 32, tokens, 256, external, false, false, true));
+        }
+    }
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS}) {
         for (int64_t tokens : {64, 300}) {
             test_cases.emplace_back(new test_prefill_norm_gate(type, 48, tokens, 200));

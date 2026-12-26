@@ -104,6 +104,21 @@ static __global__ void dsv4_hc_comb_f32(
 }
 
 #if defined(GGML_USE_HIP)
+// Qwen4 uses four contiguous streams. Issue all four pairs of loads together and
+// keep the accumulation order of dsv4_hc_pre, including the final scale.
+static __global__ void hc_pre_gated_rdna4(const float * x, const float * gate, float * dst, float scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int base = (i / 2048) * (4 * 2048) + i % 2048;
+    float sum = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const int offset = base + h * 2048;
+        const float w = 1.0f / (1.0f + expf(-gate[offset]));
+        sum += x[offset] * w;
+    }
+    dst[i] = scale * sum;
+}
+
 // Four contiguous streams, one block per stream and token. Keep the 1024-thread RMS reduction order
 // while writing both the residual (used again by HC_POST) and the input to the down projection.
 static __global__ void hc_post_rms_rdna4(
@@ -371,6 +386,16 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     GGML_ASSERT(!(gated && affine));
+
+#if defined(GGML_USE_HIP)
+    if (gated && x->type == GGML_TYPE_F32 && n_embd == 2048 && hc == 4 && n_tokens <= INT_MAX/(4*2048) &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst) &&
+            GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
+        ggml_cuda_kernel_launch(hc_pre_gated_rdna4, launch_params,
+                (const float *) x->data, (const float *) weights->data, (float *) dst->data, scale);
+        return;
+    }
+#endif
 
     auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,

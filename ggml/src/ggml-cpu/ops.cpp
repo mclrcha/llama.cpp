@@ -12568,6 +12568,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_indexer_ranges", ggml_compute_forward_lightning_indexer },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
@@ -13059,7 +13060,13 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    const bool ranges = dst->op == GGML_OP_CUSTOM;
+    if (ranges) {
+        GGML_ASSERT(m->type == GGML_TYPE_I32 && m->ne[0] == 2 && m->ne[1] == q->ne[2] && ggml_is_matrix(m));
+        GGML_ASSERT(k->type == GGML_TYPE_F32 && q->ne[3] == 1 && k->ne[3] == 1);
+    } else {
+        GGML_ASSERT(m->type == GGML_TYPE_F16);
+    }
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -13092,7 +13099,7 @@ void ggml_compute_forward_lightning_indexer(
     const int nth = params->nth;
 
     // (temporary) buffer for K converted to float
-    float * k_row_f32 = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
+    float * k_row_f32 = k_to_float ? (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32) : nullptr;
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -13123,7 +13130,12 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                if (ranges) {
+                    const int32_t * range = (const int32_t *) m_row;
+                    dst_row[ik] = score + (ik >= range[0] && ik < range[1] ? 0.0f : -INFINITY);
+                } else {
+                    dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                }
             }
         }
     }

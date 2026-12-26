@@ -147,7 +147,7 @@ void ggml_cuda_silu_f16(const float * gate, const float * up, half * dst, int64_
         int64_t k = 0, int layout = 0);
 bool quantize_mmq_norm_gate_supported(ggml_type type);
 void quantize_mmq_norm_gate_cuda(const float * x, const float * w, const float * g, float eps, void * dst, ggml_type type,
-        int nheads, int n, cudaStream_t stream);
+        int nheads, int n, cudaStream_t stream, size_t sigmoid_stride);
 void quantize_mmq_silu_cuda(const float * gate,const float * up,void * dst,ggml_type type,
     int64_t k,int64_t n,cudaStream_t stream,const int32_t * ids = nullptr);
 #endif

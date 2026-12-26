@@ -1486,7 +1486,7 @@ static void quantize_mmq_fp4_cuda(
 template <mmq_q8_1_ds_layout ds_layout, bool f16 = false>
 static __global__ void quantize_mmq_norm_gate_128(const float * __restrict__ x, const float * __restrict__ w,
         const float * __restrict__ g, void * __restrict__ vy, const float eps, const int nheads, const int ne1,
-        const int f16_layout) {
+        const int f16_layout, const size_t sigmoid_stride) {
     const int t    = blockIdx.x;
     const int h    = blockIdx.y*blockDim.y + threadIdx.y;
     const int lane = threadIdx.x;
@@ -1495,7 +1495,8 @@ static __global__ void quantize_mmq_norm_gate_128(const float * __restrict__ x, 
     }
     const int64_t base = (int64_t(t)*nheads + h)*128 + 4*lane;
     const float4 xv = *(const float4 *) (x + base);
-    const float4 gv = *(const float4 *) (g + base);
+    const size_t gate_offset = sigmoid_stride ? t*sigmoid_stride + h*128 + 4*lane : base;
+    const float4 gv = *(const float4 *) (g + gate_offset);
     const float4 wv = *(const float4 *) (w + 4*lane);
 
     // Per 32 value group: butterfly 16, 8, 4 across lanes (lane xor 4, 2, 1), then 2 and 1 inside the lane.
@@ -1527,8 +1528,8 @@ static __global__ void quantize_mmq_norm_gate_128(const float * __restrict__ x, 
         scale = rsqrtf(mean + eps);
     }
 
-    const float4 sv = make_float4(ggml_cuda_op_silu_single(gv.x), ggml_cuda_op_silu_single(gv.y),
-                                  ggml_cuda_op_silu_single(gv.z), ggml_cuda_op_silu_single(gv.w));
+    const auto activate = [=](float v) { return sigmoid_stride ? 1.0f / (1.0f + expf(-v)) : ggml_cuda_op_silu_single(v); };
+    const float4 sv = make_float4(activate(gv.x), activate(gv.y), activate(gv.z), activate(gv.w));
     float4 xi;
     {
         // The unfused path stores these products: no contraction into the block sum below.
@@ -1595,7 +1596,7 @@ void ggml_cuda_norm_gate_f16(const float * x, const float * w, const float * g, 
     constexpr int heads_per_block = 4;
     const dim3 grid(n, (nheads + heads_per_block - 1)/heads_per_block);
     const dim3 block(WARP_SIZE, heads_per_block);
-    quantize_mmq_norm_gate_128<MMQ_Q8_1_DS_LAYOUT_D4, true><<<grid, block, 0, stream>>>(x, w, g, dst, eps, nheads, n, layout);
+    quantize_mmq_norm_gate_128<MMQ_Q8_1_DS_LAYOUT_D4, true><<<grid, block, 0, stream>>>(x, w, g, dst, eps, nheads, n, layout, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1605,16 +1606,16 @@ bool quantize_mmq_norm_gate_supported(ggml_type type) {
 }
 
 void quantize_mmq_norm_gate_cuda(const float * x, const float * w, const float * g, float eps, void * dst, ggml_type type,
-        int nheads, int n, cudaStream_t stream) {
+        int nheads, int n, cudaStream_t stream, size_t sigmoid_stride) {
     constexpr int heads_per_block = 4;
     const dim3 grid(n, (nheads + heads_per_block - 1)/heads_per_block);
     const dim3 block(WARP_SIZE, heads_per_block);
     switch (mmq_get_q8_1_ds_layout(type)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
-            quantize_mmq_norm_gate_128<MMQ_Q8_1_DS_LAYOUT_D4><<<grid, block, 0, stream>>>(x, w, g, dst, eps, nheads, n, 0);
+            quantize_mmq_norm_gate_128<MMQ_Q8_1_DS_LAYOUT_D4><<<grid, block, 0, stream>>>(x, w, g, dst, eps, nheads, n, 0, sigmoid_stride);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
-            quantize_mmq_norm_gate_128<MMQ_Q8_1_DS_LAYOUT_DS4><<<grid, block, 0, stream>>>(x, w, g, dst, eps, nheads, n, 0);
+            quantize_mmq_norm_gate_128<MMQ_Q8_1_DS_LAYOUT_DS4><<<grid, block, 0, stream>>>(x, w, g, dst, eps, nheads, n, 0, sigmoid_stride);
             break;
         default:
             GGML_ABORT("unsupported MMQ layout");

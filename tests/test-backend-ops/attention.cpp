@@ -1481,7 +1481,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
-    for (int n : {1, 4, 5, 8, 17, 32}) {
+    // Cross the decode boundary and include a third tile with one live query.
+    for (int n : {1, 4, 5, 8, 9, 17, 32, 33}) {
         for (bool contiguous : {false, true}) {
             test_cases.emplace_back(new test_flash_attn_qsa(n, contiguous));
         }
@@ -2362,6 +2363,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer_gather(1089, n));
     }
     test_cases.emplace_back(new test_lightning_indexer_gather(16448, 4));
+    test_cases.emplace_back(new test_lightning_indexer_gather(39501, 4));
+    // Exercise both sides of the 16-query and 128-key tile boundaries.
+    for (const int n : { 47, 48, 49 }) {
+        for (const int kv : { 255, 257 }) {
+            test_cases.emplace_back(new test_lightning_indexer_ranges(kv, n));
+        }
+    }
     for (const int n : { 8, 17, 32, 33, 128 }) {
         for (const int kv : { 63, 64, 128, 129, 1089, 16448 }) {
             test_cases.emplace_back(new test_lightning_indexer_ranges(kv, n));

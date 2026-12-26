@@ -120,9 +120,7 @@ static __global__ void fattn_rdna4_kv_bounds_init(int2 * __restrict__ KV_bounds,
 }
 
 // Sparse prefill. Four lanes test one 32-row KV tile against all 16 queries sharing the tile.
-// A dense mask skips a tile only when all entries are -inf. The binary QSA mask also
-// exposes the union per four cells for the ordered gather in the packed kernel.
-template <bool packed>
+// A dense mask skips a tile only when all entries are -inf.
 static __global__ void fattn_r4_mark_tiles(const char * mask, uint8_t * live, const int ne01, const int steps,
         const int nb31, const int64_t nb33) {
 #ifdef FATTN_RDNA4_AVAILABLE
@@ -133,27 +131,12 @@ static __global__ void fattn_r4_mark_tiles(const char * mask, uint8_t * live, co
     if (step < steps) {
         const int end = min(tile*16 + 16, ne01);
 #pragma unroll 4
-        for (int q = tile*16 + (packed ? lane%4 : 0); q < end; q += (packed ? 4 : 1)) {
+        for (int q = tile*16; q < end; ++q) {
             const char * row = mask + blockIdx.z*nb33 + int64_t(q)*nb31;
-            if constexpr (packed) {
-                bits |= ((const uint32_t *) row)[step];
-                continue;
-            }
             const uint4 v = ((const uint4 *) row)[4*step + lane%4];
             constexpr uint32_t drop = 0xfc00fc00u;
             bits |= (v.x ^ drop) | (v.y ^ drop) | (v.z ^ drop) | (v.w ^ drop);
         }
-    }
-    if constexpr (packed) {
-        bits |= ggml_cuda_shfl_xor(bits, 1);
-        bits |= ggml_cuda_shfl_xor(bits, 2);
-        if (step < steps) {
-            const uint32_t pair = bits >> (8*(lane%4));
-            const size_t j = (size_t(tile)*steps + step)*8 + 2*(lane%4);
-            live[j] = pair & 15;
-            live[j + 1] = (pair >> 4) & 15;
-        }
-        return;
     }
     const uint32_t ballot = __builtin_amdgcn_ballot_w32(bits != 0);
     if (step < steps && lane%4 == 0) {
@@ -166,31 +149,85 @@ static __global__ void fattn_r4_mark_tiles(const char * mask, uint8_t * live, co
 }
 
 // One wave per query tile produces the ordered list, shared across all heads. The final entry is its length.
-template <bool packed>
 static __global__ void fattn_r4_pack_tiles(const uint8_t * flags, int * lists, const int steps) {
 #ifdef FATTN_RDNA4_AVAILABLE
     const uint8_t * live = flags + size_t(blockIdx.x)*steps;
-    int * list = lists + size_t(blockIdx.x)*(steps + (packed ? 8 : 1));
+    int * list = lists + size_t(blockIdx.x)*(steps + 1);
     const int lane = threadIdx.x;
     int count = 0;
     for (int i = 0; i < steps; i += WARP_SIZE) {
         const bool keep = i + lane < steps && live[i + lane] != 0;
         const uint32_t ballot = __builtin_amdgcn_ballot_w32(keep);
         if (keep) {
-            list[count + __popc(ballot & ((1u << lane) - 1))] = (i + lane)*(packed ? 4 : fattn_r4::BC);
+            list[count + __popc(ballot & ((1u << lane) - 1))] = (i + lane)*fattn_r4::BC;
         }
         count += __popc(ballot);
     }
     if (lane == 0) {
-        if constexpr (packed) {
-            while (count%8) {
-                list[count++] = -1;
-            }
-        }
-        list[steps] = count*(packed ? 4 : fattn_r4::BC);
+        list[steps] = count*fattn_r4::BC;
     }
 #else
     GGML_UNUSED_VARS(flags, lists, steps);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// The fused QSA mask uses one bit per cell in the F16 selection tensor.
+// Reuse the disjoint space following those words for the ordered KV lists.
+static int * fattn_r4_qsa_workspace(const ggml_tensor * mask, size_t words, size_t entries) {
+    GGML_ASSERT((words + entries)*sizeof(uint32_t) <= ggml_nbytes(mask));
+    return (int *) mask->data + words;
+}
+
+// One block per 16 queries. Each lane combines a word across queries, then
+// emits the first cell of each nonempty group of four, in ascending order.
+static __global__ void fattn_r4_qsa_lists(const uint32_t * words, int * lists, int nt, int stride) {
+#ifdef FATTN_RDNA4_AVAILABLE
+    constexpr int waves = 8;
+    __shared__ int totals[waves];
+    const int first = blockIdx.x*16;
+    const int end = min(first + 16, nt);
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int wave = threadIdx.x / WARP_SIZE;
+    int * list = lists + size_t(blockIdx.x)*(stride*8 + 8);
+    int count = 0;
+    for (int base = 0; base < stride; base += waves*WARP_SIZE) {
+        const int col = base + threadIdx.x;
+        uint32_t bits = 0;
+        if (col < stride) {
+#pragma unroll 4
+            for (int q = first; q < end; ++q) {
+                bits |= words[size_t(q)*stride + col];
+            }
+        }
+        bits |= bits >> 2;
+        bits = (bits | (bits >> 1)) & 0x11111111u;
+        const int n = __popc(bits);
+        const int prefix = warp_prefix_inclusive_sum(n);
+        if (lane == WARP_SIZE - 1) {
+            totals[wave] = prefix;
+        }
+        fattn_r4_lds_barrier();
+        int offset = count + prefix - n;
+#pragma unroll
+        for (int w = 0; w < waves; ++w) {
+            offset += w < wave ? totals[w] : 0;
+            count += totals[w];
+        }
+        fattn_r4_lds_barrier();
+        while (bits) {
+            list[offset++] = 32*col + (__ffs(bits) - 1);
+            bits &= bits - 1;
+        }
+    }
+    if (threadIdx.x == 0) {
+        while (count%8) {
+            list[count++] = -1;
+        }
+        list[stride*8] = count*4;
+    }
+#else
+    GGML_UNUSED_VARS(words, lists, nt, stride);
     NO_DEVICE_CODE;
 #endif
 }
@@ -885,18 +922,23 @@ void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor
             int64_t(ntiles)*ne03 <= INT_MAX;
     ggml_cuda_pool_alloc<uint8_t> flags(ctx.pool());
     ggml_cuda_pool_alloc<int> indices(ctx.pool());
+    int * lists = nullptr;
     GGML_ASSERT(!packed || sparse);
-    if (sparse) {
+    if (packed) {
+        GGML_ASSERT(ne03 == 1);
+        const int steps = ne11/fattn_r4::BC;
+        lists = fattn_r4_qsa_workspace(mask, size_t(ne01)*steps, size_t(ntiles)*8*(steps + 1));
+        fattn_r4_qsa_lists<<<ntiles, 8*WARP_SIZE, 0, stream>>>((const uint32_t *) mask->data, lists, ne01, steps);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (sparse) {
         const int steps = ne11/fattn_r4::BC;
         const int n = ntiles*ne03;
-        const int factor = packed ? fattn_r4::BC/4 : 1;
-        flags.alloc(size_t(n)*factor*steps);
-        indices.alloc(size_t(n)*factor*(steps + 1));
-        (packed ? fattn_r4_mark_tiles<true> : fattn_r4_mark_tiles<false>)<<<dim3((steps + 63)/64, ntiles, ne03), 256, 0, stream>>>(
+        flags.alloc(size_t(n)*steps);
+        lists = indices.alloc(size_t(n)*(steps + 1));
+        fattn_r4_mark_tiles<<<dim3((steps + 63)/64, ntiles, ne03), 256, 0, stream>>>(
                 (const char *) mask->data, flags.get(), ne01, steps, nb31, nb33);
         CUDA_CHECK(cudaGetLastError());
-        (packed ? fattn_r4_pack_tiles<true> : fattn_r4_pack_tiles<false>)<<<n, WARP_SIZE, 0, stream>>>(
-                flags.get(), indices.get(), steps*factor);
+        fattn_r4_pack_tiles<<<n, WARP_SIZE, 0, stream>>>(flags.get(), lists, steps);
         CUDA_CHECK(cudaGetLastError());
     } else if (mask) {
         const int nchunks = (ne11 + fattn_r4::KV_MAX_STEP - 1)/fattn_r4::KV_MAX_STEP;
@@ -927,7 +969,7 @@ void ggml_cuda_flash_attn_ext_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor
 #define FATTN_R4_ARGS \
             (const char *) Q->data, K_data, V_data, mask ? (const char *) mask->data : nullptr, KV_bounds, (float *) dst->data, \
             scale_log2, ne01, ne02, ne11, gqa_ratio, Q->nb[1], Q->nb[2], Q->nb[3], \
-            nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, hp_log2, grid_mode, indices.get()
+            nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, hp_log2, grid_mode, lists
 #define FATTN_R4_LAUNCH(NW, M) (q8 ? fattn_rdna4_d256<NW, M, true> : fattn_rdna4_d256<NW, M, false>)<<<grid, block, fattn_r4::smem(NW), stream>>>(FATTN_R4_ARGS)
 #define FATTN_R4_EXPERIMENT(M, V, R, P) fattn_rdna4_d256<16, M, false, V, R, P><<<grid, block, (R ? 32768 : fattn_r4::smem(16)) + (P ? 16*sizeof(unsigned) : 0), stream>>>(FATTN_R4_ARGS)
 #define FATTN_R4_EXPERIMENT_MASK(V, R, P) do { \
@@ -1499,10 +1541,10 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
     }
 
     const int64_t nb33 = mask->ne[3] > 1 ? mask->nb[3] : 0;
-    ggml_cuda_pool_alloc<int> indices(ctx.pool());
+    int * lists = nullptr;
     if (packed) {
-        indices.alloc(size_t(nsteps)*8 + pb);
-        fattn_r4_dec_lists<<<pb, WARP_SIZE, 0, stream>>>((const uint32_t *) mask->data, indices.get(), nsteps, ne01);
+        lists = fattn_r4_qsa_workspace(mask, size_t(ne01)*nsteps, size_t(nsteps)*8 + pb);
+        fattn_r4_dec_lists<<<pb, WARP_SIZE, 0, stream>>>((const uint32_t *) mask->data, lists, nsteps, ne01);
         CUDA_CHECK(cudaGetLastError());
     }
     const dim3 grid(K->ne[2], pb, ne03*query_groups);
@@ -1532,7 +1574,7 @@ void ggml_cuda_flash_attn_ext_rdna4_dec(ggml_backend_cuda_context & ctx, ggml_te
         kernel<<<grid, dim3(WARP_SIZE, NWD), fattn_r4d::smem(NWD), stream>>>(
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, out, dst_meta.ptr,
             scale, ne01, ne02, gqa, nsteps, Q->nb[1], Q->nb[2], Q->nb[3],
-            K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], packed ? K->ne[1]/8 : mask->nb[1], nb33, indices.get());
+            K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], packed ? K->ne[1]/8 : mask->nb[1], nb33, lists);
     };
     if (ncols <= 32) {
         launch(std::integral_constant<int, fattn_r4d::NW>{});

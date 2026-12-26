@@ -46,7 +46,19 @@ template<typename T, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 #if defined(GGML_USE_HIP)
 #if defined(__gfx1201__)
-    // Keep the FP32 reduction order of the R9700 kernels used by DFlash2.
+    // Keep the descending FP32 XOR tree used by DFlash2, including lanes other
+    // than zero. A row rotation by 8 and DPP8 [4,5,6,7,0,1,2,3] implement
+    // XOR 8 and XOR 4 exactly. Only XOR 16 needs to cross a 16-lane row.
+    if constexpr (std::is_same_v<T, float> && (width == 32 || width == 16)) {
+        if constexpr (width == 32) {
+            x += ggml_cuda_shfl_xor(x, 16, width);
+        }
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
+        x += __int_as_float(__builtin_amdgcn_mov_dpp8(__float_as_int(x), 0x688fac));
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
+        return x;
+    }
     constexpr bool use_dpp = !std::is_same_v<T, float>;
 #else
     constexpr bool use_dpp = true;

@@ -324,6 +324,14 @@ void ggml_cuda_mul_mat_q(
             }
         }
 
+#if defined(GGML_USE_HIP)
+        // The narrow HC projections either have only 260 rows or a 256-value
+        // reduction. Use 64x64 tiles to spread them across more RDNA4 CUs.
+        if (!ids && !fusion && src0->type == GGML_TYPE_Q8_0 && ne11 >= 128 && GGML_CUDA_CC_IS_RDNA4(cc) &&
+                ((ne00 == 8192 && ne01 == 260) || (ne00 == 256 && ne01 == 8192))) {
+            ncols_opt = 64;
+        }
+#endif
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
     }
     GGML_ASSERT(J_best > 0);

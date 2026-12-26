@@ -2242,7 +2242,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     return true;
 }
 
-// One ID per row in priority order, prefixed with the source vocabulary size. Only the draft uses the compact copy.
+// One ID per row in priority order, prefixed with the source vocabulary size. Only the draft uses this subset.
 void llama_model_base::load_dflash2_draft_ids() {
     const char * path = std::getenv("LLAMA_DFLASH2_DRAFT_VOCAB_FILE");
     const char * size = std::getenv("LLAMA_DFLASH2_DRAFT_VOCAB");
@@ -2274,32 +2274,44 @@ void llama_model_base::load_dflash2_draft_ids() {
         throw std::runtime_error(format("duplicate DFlash2 token ID in %s", path));
     }
 
+    // On R9700 the four-position selector can gather Q6_K rows directly
+    // in the matvec. Avoid a second weight buffer and the host round trip.
+    auto * buft = ggml_backend_buffer_get_type(output->buffer);
+    auto * dev  = ggml_backend_buft_get_device(buft);
+    const bool indexed = output->ne[0] == 2048 && dev && !std::strncmp(ggml_backend_dev_name(dev), "ROCm", 4) &&
+            std::strstr(ggml_backend_dev_description(dev), "R9700");
     ggml_context_ptr ctx { ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }) };
-    auto * w = ggml_new_tensor_2d(ctx.get(), output->type, output->ne[0], count);
-    ggml_set_name(w, "dflash2_draft.weight");
+    ggml_tensor * w = nullptr;
+    if (!indexed) {
+        w = ggml_new_tensor_2d(ctx.get(), output->type, output->ne[0], count);
+        ggml_set_name(w, "dflash2_draft.weight");
+    }
     auto * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, count);
     ggml_set_name(t, "dflash2_draft_ids");
-    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(output->buffer)) };
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
     if (!buf) {
         throw std::runtime_error("could not allocate DFlash2 draft IDs");
     }
     ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    // Copy complete quantized rows without changing the verifier or converting its weights.
-    const size_t stride = output->nb[1];
-    std::vector<uint8_t> original(ggml_nbytes(output));
-    std::vector<uint8_t> compact(ggml_nbytes(w));
-    ggml_backend_tensor_get(output, original.data(), 0, original.size());
-    for (size_t i = 0; i < ids.size(); ++i) {
-        memcpy(compact.data() + i*stride, original.data() + ids[i]*stride, stride);
+    if (w) {
+        // Copy complete quantized rows without changing the verifier or converting its weights.
+        const size_t stride = output->nb[1];
+        std::vector<uint8_t> original(ggml_nbytes(output));
+        std::vector<uint8_t> compact(ggml_nbytes(w));
+        ggml_backend_tensor_get(output, original.data(), 0, original.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            memcpy(compact.data() + i*stride, original.data() + ids[i]*stride, stride);
+        }
+        ggml_backend_tensor_set(w, compact.data(), 0, compact.size());
     }
-    ggml_backend_tensor_set(w, compact.data(), 0, compact.size());
     ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
     std::vector<ggml_backend_buffer_ptr> bufs;
     bufs.emplace_back(std::move(buf));
     pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
     dflash2_draft_ids = t;
     dflash2_draft_head = w;
-    LLAMA_LOG_INFO("%s: %lld of %lld DFlash2 rows from %s\n", __func__, (long long) count, (long long) n_vocab, path);
+    LLAMA_LOG_INFO("%s: %lld of %lld DFlash2 rows from %s (%s)\n", __func__, (long long) count, (long long) n_vocab,
+            path, indexed ? "indexed" : "copy");
 }
 
 // The MTP draft head only proposes tokens: the target scores every position again, so its precision changes the

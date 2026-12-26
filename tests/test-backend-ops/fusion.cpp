@@ -4734,6 +4734,87 @@ struct test_qwen4_prefill_router : public test_case {
     }
 };
 
+struct test_dflash2_selector : public test_case {
+    const bool strided;
+
+    explicit test_dflash2_selector(bool strided) : strided(strided) {}
+    std::string op_desc(ggml_tensor *) override { return "DFLASH2_SELECTOR"; }
+    std::string vars() override { return VAR_TO_STR(strided); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 16, 3);
+        auto * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, strided ? 272 : 256, 16, 3);
+        if (strided) {
+            b = ggml_view_3d(ctx, b, 256, 16, 3, b->nb[1], b->nb[2], 0);
+        }
+        return ggml_mul_mat(ctx, a, b);
+    }
+};
+
+struct test_dflash2_rows : public test_case {
+    const int count;
+    const bool broadcast;
+
+    test_dflash2_rows(int count, bool broadcast) : count(count), broadcast(broadcast) {}
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::string op_desc(ggml_tensor *) override { return "DFLASH2_ROWS"; }
+    std::string vars() override { return VARS_TO_STR2(count, broadcast); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 2048, 257);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, count, 4);
+        if (broadcast) {
+            ids->nb[1] = 0;
+        }
+        auto * full = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w, x), 1, 257, 4);
+        return ggml_get_rows(ctx, full, ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(ggml_nbytes(t)/sizeof(int32_t));
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    ids[j] = 256 - (37*j)%257;
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_hc_up_q8 : public test_case {
+    const int64_t tokens;
+    const bool reuse;
+
+    test_hc_up_q8(int64_t tokens, bool reuse) : tokens(tokens), reuse(reuse) {}
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::string op_desc(ggml_tensor *) override { return "HC_UP_Q8"; }
+    std::string vars() override { return VARS_TO_STR2(tokens, reuse); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, tokens);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 8192);
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, tokens);
+        auto * mm = ggml_mul_mat(ctx, w, a);
+        auto * gate = ggml_reshape_3d(ctx, mm, 2048, 4, tokens);
+        auto * pre = ggml_dsv4_hc_pre_gated(ctx, x, gate, 0.25f);
+        if (reuse) {
+            return ggml_concat(ctx, pre, mm, 0);
+        }
+        if (tokens == 4) {
+            auto * next = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 256);
+            return ggml_concat(ctx, pre, ggml_mul_mat(ctx, next, pre), 0);
+        }
+        return pre;
+    }
+};
+
 struct test_mmq_down_ids : public test_case {
     const bool different;
 
@@ -4998,6 +5079,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_qwen4_prefill_router(tokens, false));
     }
     test_cases.emplace_back(new test_qwen4_prefill_router(128, true));
+
+    for (bool strided : {false, true}) {
+        test_cases.emplace_back(new test_dflash2_selector(strided));
+    }
+    for (int count : {1, 128, 129}) {
+        test_cases.emplace_back(new test_dflash2_rows(count, true));
+    }
+    test_cases.emplace_back(new test_dflash2_rows(129, false));
+    for (int64_t tokens : {3, 4, 128, 144, 145}) {
+        test_cases.emplace_back(new test_hc_up_q8(tokens, false));
+    }
+    test_cases.emplace_back(new test_hc_up_q8(4, true));
+    test_cases.emplace_back(new test_hc_up_q8(128, true));
 
     for (bool different : {false, true}) {
         test_cases.emplace_back(new test_mmq_down_ids(different));

@@ -686,11 +686,21 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur, ggml_tensor * output) {
+ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur, ggml_tensor * output, ggml_tensor * rows) {
     if (!output) {
         output = get_lm_head(*this, model);
     }
+    // Broadcast one list of output IDs across the draft positions. Backends
+    // without an indexed matvec can still gather from the complete logits.
+    if (rows) {
+        rows = ggml_view_2d(ctx0, rows, rows->ne[1], cur->ne[1], 0, 0);
+        ggml_build_forward_expand(gf, rows);
+    }
     cur = build_lora_mm(output, cur);
+    if (rows) {
+        cur = ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], cur->ne[1]);
+        cur = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, cur, rows), rows->ne[0], rows->ne[1]);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

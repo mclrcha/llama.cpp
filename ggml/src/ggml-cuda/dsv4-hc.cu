@@ -4,7 +4,9 @@
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 #if defined(GGML_USE_HIP)
-#include "quantize-types.cuh"
+#include "quantize.cuh"
+#include "mma.cuh"
+#include "quantize-unpack.cuh"
 #include "unary.cuh"
 #endif
 
@@ -108,6 +110,96 @@ static __global__ void dsv4_hc_comb_f32(
 }
 
 #if defined(GGML_USE_HIP)
+// Qwen4 HC_UP [256, 8192]. All four gates of a channel are consumed
+// together. Stage 16 rows from each stream once for the block, then
+// reduce the four sigmoid products in registers, keeping the MMQ order.
+template<int nw>
+static __global__ void __launch_bounds__(nw*32) hc_up_mmq_rdna4(
+        const block_q8_0 * __restrict__ w, const block_q8_1_mmq * __restrict__ y,
+        const float * __restrict__ x, float * __restrict__ dst, float scale, int nt) {
+#if defined(RDNA4)
+    using namespace ggml_cuda_mma;
+    using in = tile<16, 8, int, DATA_LAYOUT_I_MAJOR>;
+    using acc = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
+    __shared__ int qs[64][68];
+    __shared__ float ds[8][64];
+    const int base = blockIdx.x * 16;
+    const int lane = threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < 64; j += nw) {
+        const int row = j + threadIdx.y;
+        const int offset = (row/16*2048 + base + row%16)*8;
+        qs[row][lane]      = get_int_b2(w[offset + lane/8].qs, lane%8);
+        qs[row][lane + 32] = get_int_b2(w[offset + lane/8 + 4].qs, lane%8);
+    }
+#pragma unroll
+    for (int j = 0; j < 64; j += 4*nw) {
+        const int row = j + 4*threadIdx.y + lane/8;
+        ds[lane%8][row] = w[(row/16*2048 + base + row%16)*8 + lane%8].d;
+    }
+    __syncthreads();
+    const int t0 = (blockIdx.y*nw + threadIdx.y)*16;
+    if (t0 >= nt) {
+        return;
+    }
+    const int t = t0 + lane%16;
+    float sum[4][8] = {};
+#pragma unroll 2
+    for (int k = 0; k < 8; ++k) {
+        const auto & yb = y[(k/4)*nt + t];
+        in b;
+        ggml_cuda_memcpy_1<16>(b.x, yb.qs + (k%4)*32 + 16*(lane/16));
+        const float d = yb.d4[k%4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            in a;
+            load_ldmatrix(a, &qs[h*16][k*8], 68);
+            acc c;
+            mma(c, a, b);
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                sum[h][l] += c.x[l]*ds[k][h*16 + acc::get_i(l)]*d;
+            }
+        }
+    }
+    const int col = base + acc::get_i(0);
+    float out[8] = {};
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float v[8];
+        ggml_cuda_memcpy_1<16>(v,     x + (t*4 + h)*2048 + col);
+        ggml_cuda_memcpy_1<16>(v + 4, x + (t*4 + h)*2048 + col + 4);
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            out[l] += v[l] * (1.0f / (1.0f + expf(-sum[h][l])));
+        }
+    }
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        out[l] *= scale;
+    }
+    ggml_cuda_memcpy_1<16>(dst + t*2048 + col,     out);
+    ggml_cuda_memcpy_1<16>(dst + t*2048 + col + 4, out + 4);
+#else
+    GGML_UNUSED_VARS(w, y, x, dst, scale, nt);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_hc_up_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre) {
+    const auto * a = mm->src[1];
+    const int nt = a->ne[1];
+    ggml_cuda_pool_alloc<block_q8_1_mmq> temp(ctx.pool(), size_t(nt)*MATRIX_ROW_PADDING/QK8_1_MMQ);
+    quantize_mmq_q8_1_cuda(a->data, a->type, nullptr, temp.get(), GGML_TYPE_Q8_0, 256, 256, 256*nt, 256*nt,
+                           MATRIX_ROW_PADDING, nt, 1, 1, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    constexpr int nw = 8;
+    hc_up_mmq_rdna4<nw><<<dim3(128, (nt + 16*nw - 1)/(16*nw)), dim3(32, nw), 0, ctx.stream()>>>(
+        (const block_q8_0 *) mm->src[0]->data, temp.get(), (const float *) pre->src[0]->data,
+        (float *) pre->data, ggml_get_op_params_f32(pre, 0), nt);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Qwen4 uses four contiguous streams. Issue all four pairs of loads together and
 // keep the accumulation order of dsv4_hc_pre, including the final scale.
 static __global__ void hc_pre_gated_rdna4(const float * x, const float * gate, float * dst, float scale) {

@@ -16,6 +16,30 @@
 #include <cstring>
 
 #if defined(GGML_USE_HIP)
+// The DFlash2 selector scores pairs of 16 candidates for each position.
+// Each 16x16 product is smaller than one BLAS tile. Stage both matrices
+// in LDS and keep the sequential FP32 dot product for every pair.
+static __global__ void __launch_bounds__(256) selector_scores_rdna4(
+        const float * __restrict__ next, const float * __restrict__ prev, float * __restrict__ dst) {
+    const int tid = threadIdx.x;
+    const int pos = blockIdx.x;
+    __shared__ float a[256][17];
+    __shared__ float b[256][17];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int idx = (pos*16 + i)*256 + tid;
+        a[tid][i] = next[idx];
+        b[tid][i] = prev[idx];
+    }
+    __syncthreads();
+    float sum = 0.0f;
+#pragma unroll 16
+    for (int k = 0; k < 256; ++k) {
+        sum = fmaf(a[k][tid%16], b[k][tid/16], sum);
+    }
+    dst[pos*256 + tid] = sum;
+}
+
 // Qwen4 prefill router [2048, 256]. The FP32 GEMM selected by the library can
 // change between launches of the server. Tiny differences in this reduction
 // can change the selected experts. Keep a fixed order for every output,
@@ -316,6 +340,16 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
 #if defined(GGML_USE_HIP)
     if constexpr (compute_type == GGML_TYPE_F32) {
+        if (ne10 == 256 && ne01 == 16 && ne11 == 16 && ne02 == ne12 && ne12 > 0 && ne12 <= 64 &&
+                ne03 == 1 && ne13 == 1 &&
+                src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
+            selector_scores_rdna4<<<ne12, 256, 0, main_stream>>>(
+                (const float *) src0_ptr, (const float *) src1_ptr, (float *) dst_ptr);
+            CUDA_CHECK(cudaGetLastError());
+            return false;
+        }
         static const bool enabled = [] {
             const char * value = getenv("GGML_HIP_PREFILL_ROUTER");
             return !value || std::atoi(value) != 0;

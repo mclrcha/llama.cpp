@@ -244,13 +244,12 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * ids  = nullptr;
     if (!n_outputs && !model.output && !model.d2t && cparams.ctx_other && loras->empty()) {
         const auto * target = llama_get_model(cparams.ctx_other);
-        if (target->dflash2_draft_head && target->dflash2_draft_ids &&
-                target->dflash2_draft_head->ne[1] >= hparams.dflash_selector_top_k &&
+        if (target->dflash2_draft_ids && target->dflash2_draft_ids->ne[1] >= hparams.dflash_selector_top_k &&
                 target->output->ne[1] == model.vocab.n_tokens()) {
             head = target->dflash2_draft_head;
             ids  = target->dflash2_draft_ids;
         }
     }
-    build_logits(cur, head);
+    build_logits(cur, head, head ? nullptr : ids);
     build_dflash2_selector(*this, model, inp_tokens, ids);
 }

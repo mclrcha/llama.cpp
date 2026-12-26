@@ -2096,6 +2096,132 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
     return data;
 }
 
+#if defined(GGML_USE_HIP)
+// Fuse Q6_K projection + gather. Match the four-column RDNA4 MMVQ
+// kernel's two rows per wave, Q8_1 input and reduction order.
+static __global__ void __launch_bounds__(32) mmvq_q6_k_rows_rdna4(
+        const block_q6_K * __restrict__ w, const block_q8_1 * __restrict__ y,
+        const int32_t * __restrict__ ids, float * __restrict__ dst, int n, int vocab) {
+    constexpr int vdr = VDR_Q6_K_Q8_1_MMVQ;
+    constexpr int lanes = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qi / vdr;
+    constexpr int blocks = 2048 / QK_K;
+    const int lane = threadIdx.x;
+    const int row = blockIdx.x * 2;
+    const int first = ids[row];
+    const int last = row + 1 < n ? ids[row + 1] : first;
+    const int rows[] = { first, last };
+    if (unsigned(first) >= unsigned(vocab) || unsigned(last) >= unsigned(vocab)) {
+        __trap();
+    }
+    float sum[4][2] = {};
+#pragma unroll 2
+    for (int k = lane / lanes; k < blocks; k += 32 / lanes) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                sum[j][i] += vec_dot_q6_K_q8_1(w, y + j*(2048/QK8_1) + k*(QK_K/QK8_1),
+                                              rows[i]*blocks + k, vdr*(lane % lanes));
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = warp_reduce_sum<32, true>(sum[j][0]);
+        const float b = warp_reduce_sum<32>(sum[j][1]);
+        if (lane == 0) {
+            dst[j*n + row] = a;
+        }
+        if (lane == 1 && row + 1 < n) {
+            dst[j*n + row + 1] = b;
+        }
+    }
+}
+
+void ggml_cuda_mmvq_q6_k_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+                              const ggml_tensor * ids, ggml_tensor * dst) {
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
+    const auto * y = (const block_q8_1 *) mmvq_get_src1_q8_1(ctx, x, tmp, ctx.stream());
+    const int n = ids->ne[0];
+    mmvq_q6_k_rows_rdna4<<<(n + 1)/2, 32, 0, ctx.stream()>>>(
+        (const block_q6_K *) w->data, y, (const int32_t *) ids->data, (float *) dst->data, n, w->ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// One group of 16 lanes computes one 256-wide gate. The original Q8_0
+// matvec uses only its first 16 lanes for this width, so the remaining
+// reductions can be performed in the same XOR order.
+static __global__ void __launch_bounds__(512) hc_up_q8_rdna4(
+        const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ y,
+        const float * __restrict__ x, float * __restrict__ dst, block_q8_1 * __restrict__ q, float scale) {
+    const int tid = threadIdx.x;
+    const int lane = tid % 16;
+    __shared__ float gates[4][4][32];
+    const int channel = tid/16;
+    const int row = blockIdx.x*32 + channel;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const block_q8_0 & xb = w[(row + h*2048)*8 + lane/2];
+        int vx[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            vx[l] = get_int_b2(xb.qs, 4*(lane%2) + l);
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const block_q8_1 & yb = y[t*(MATRIX_ROW_PADDING/QK8_1) + lane/2];
+            int vy[4];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                vy[l] = get_int_b4(yb.qs, 4*(lane%2) + l);
+            }
+            float val = vec_dot_q8_0_q8_1_impl<float, 4>(vx, vy, xb.d, __low2half(yb.ds));
+            // Round the scaled dot before the shuffle. Otherwise HIP can
+            // fuse it into the first addition after removing the zero lanes.
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(val));
+#endif
+            const float result = warp_reduce_sum<16>(val);
+            if (lane == 0) {
+                gates[t][h][channel] = result;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const int t = tid/32;
+        const int c = tid%32;
+        const int r = blockIdx.x*32 + c;
+        float sum = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float g = 1.0f / (1.0f + expf(-gates[t][h][c]));
+            sum += x[(t*4 + h)*2048 + r] * g;
+        }
+        const float value = scale * sum;
+        const int index = t*2048 + r;
+        dst[index] = value;
+        const float amax = warp_reduce_max<32>(fabsf(value));
+        const float total = warp_reduce_sum<32>(value);
+        const float d = amax / 127.0f;
+        q[index/32].qs[c] = amax == 0.0f ? 0 : roundf(value / d);
+        if (c == 0) {
+            q[index/32].ds = make_half2(d, total);
+        }
+    }
+}
+
+void ggml_cuda_hc_up_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre) {
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
+    const auto * y = (const block_q8_1 *) mmvq_get_src1_q8_1(ctx, mm->src[1], tmp, ctx.stream());
+    auto * q = (block_q8_1 *) ctx.mmvq_cache.reserve(pre);
+    hc_up_q8_rdna4<<<64, 512, 0, ctx.stream()>>>(
+        (const block_q8_0 *) mm->src[0]->data, y, (const float *) pre->src[0]->data,
+        (float *) pre->data, q, ggml_get_op_params_f32(pre, 0));
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 // Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 

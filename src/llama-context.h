@@ -269,6 +269,7 @@ private:
 
     // copy the logits still kept on the device (cparams.logits_topk) into the output buffer
     void logits_lazy_materialize();
+    ggml_tensor * logits_snapshot(ggml_backend_t backend, ggml_tensor * src);
 
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
     void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
@@ -550,6 +551,14 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // A draft and its target can reuse the same compute buffer between
+    // sampling the top-k and requesting the full logits of that batch.
+    struct {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        std::array<ggml_tensor *, 8> rows = {};
+    } logits_saved;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

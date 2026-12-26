@@ -2060,6 +2060,55 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
     printf("backend multi-output CPU suffix test PASSED\n");
 }
 
+// A paired context is allowed to reuse the compute buffer. Reading a
+// full logit row afterwards must still agree with its saved top-k values.
+static void test_paired_logits(const test_params & params) {
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 512;
+    cp.n_batch = 128;
+    cp.n_ubatch = 128;
+    cp.n_outputs_max_per_seq = 8;
+    llama_context_ptr parent(llama_init_from_model(params.model.get(), cp));
+    GGML_ASSERT(parent);
+    cp.ctx_other = parent.get();
+    llama_context_ptr child(llama_init_from_model(params.model.get(), cp));
+    GGML_ASSERT(child);
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(params.model.get()));
+    auto decode = [](llama_context * ctx, int n, llama_token id, bool all, llama_pos & pos) {
+        common_batch batch(ctx);
+        for (int i = 0; i < n; ++i) {
+            batch.add(id, pos++, 0, all || i == n - 1);
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    };
+
+    llama_pos pos_parent = 0;
+    llama_pos pos_child = 0;
+    for (int n : {1, 4, 8, 2}) {
+        decode(parent.get(), n, 1, true, pos_parent);
+        llama_synchronize(parent.get());
+        // Write different activations into the shared arena before fetching
+        // logits. The top-k metadata resides outside that arena.
+        decode(child.get(), 64, 2, false, pos_child);
+        llama_synchronize(child.get());
+        for (int row = n - 1; row >= 0; --row) {
+            int k = 0;
+            const llama_token * ids = nullptr;
+            const float * vals = nullptr;
+            if (!llama_get_logits_topk_ith(parent.get(), row, &k, &ids, &vals)) {
+                continue; // device top-k disabled or unavailable for this model
+            }
+            const float * logits = llama_get_logits_ith(parent.get(), row);
+            GGML_ASSERT(logits && k > 0);
+            for (int i = 0; i < k; ++i) {
+                GGML_ASSERT(ids[i] >= 0 && ids[i] < n_vocab);
+                GGML_ASSERT(logits[ids[i]] == vals[i]);
+            }
+        }
+    }
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2068,6 +2117,7 @@ struct backend_test_case {
 
 // note: test names are "test_<suffix>" and match the function implementing them
 static const backend_test_case BACKEND_TESTS[] = {
+    { "test_paired_logits",          test_paired_logits,          true },
     // single sampler
     { "test_greedy",                 test_greedy,                 true },
     { "test_greedy_filtered",        test_greedy_filtered,        true },

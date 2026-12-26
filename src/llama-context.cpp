@@ -932,7 +932,9 @@ void llama_context::sched_new(const sched_params & params) {
 
         LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
 
-        // the first reservation can grow the shared compute buffers
+        // The parent could have decoded before it had a child. Preserve any
+        // logits still in its compute buffer before the first shared reserve.
+        parent->logits_lazy_materialize();
         sched_sync_family();
     }
 
@@ -1562,6 +1564,49 @@ float * llama_context::get_logits() {
     std::fill(logits_topk_valid.begin(), logits_topk_valid.end(), 0);
 
     return logits.data;
+}
+
+// Full logits must remain readable after another context runs a graph in
+// the same compute buffers. Keep a private device copy for small top-k
+// batches, falling back to the existing host output if it cannot be saved.
+ggml_tensor * llama_context::logits_snapshot(ggml_backend_t backend, ggml_tensor * src) {
+    if (ggml_backend_buffer_is_host(src->buffer)) {
+        return nullptr;
+    }
+    if (!sched_child && ctx_children.empty()) {
+        return src;
+    }
+
+    auto & saved = logits_saved;
+    const size_t n = src->ne[1];
+    if (n == 0 || n > saved.rows.size() || src->type != GGML_TYPE_F32 ||
+            src->ne[0] != model.vocab.n_tokens() || !ggml_is_matrix(src) || !ggml_is_contiguous(src)) {
+        return nullptr;
+    }
+    const auto buft = ggml_backend_buffer_get_type(src->buffer);
+    if (!saved.ctx) {
+        saved.ctx.reset(ggml_init({ ggml_tensor_overhead()*saved.rows.size(), nullptr, true }));
+        if (!saved.ctx) {
+            return nullptr;
+        }
+        // All views share the same allocation. Keep their shapes stable for
+        // asynchronous copies, including transitions between batch sizes.
+        auto * full = ggml_new_tensor_2d(saved.ctx.get(), GGML_TYPE_F32, src->ne[0], saved.rows.size());
+        saved.rows.back() = full;
+        for (size_t i = 1; i < saved.rows.size(); ++i) {
+            saved.rows[i-1] = ggml_view_2d(saved.ctx.get(), full, src->ne[0], i, full->nb[1], 0);
+        }
+        saved.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(saved.ctx.get(), buft));
+    }
+    if (!saved.buf || ggml_backend_buffer_get_type(saved.buf.get()) != buft) {
+        return nullptr;
+    }
+    ggml_tensor * dst = saved.rows[n-1];
+    if (!ggml_are_same_stride(src, dst)) {
+        return nullptr;
+    }
+    ggml_backend_tensor_copy_async(backend, backend, src, dst);
+    return dst;
 }
 
 void llama_context::logits_lazy_materialize() {
@@ -3109,15 +3154,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ggml_backend_tensor_get_async(backend_res, t_ids,  logits_topk_ids.data()  + n_outputs_prev*kt, 0, n_outputs*kt*sizeof(int32_t));
                     ggml_backend_tensor_get_async(backend_res, t_vals, logits_topk_vals.data() + n_outputs_prev*kt, 0, n_outputs*kt*sizeof(float));
                     std::fill(logits_topk_valid.begin() + n_outputs_prev, logits_topk_valid.begin() + n_outputs_prev + n_outputs, 1);
-                    // On the host the scheduler can reuse the graph storage before a
-                    // caller asks for full logits (e.g. after running a draft graph).
-                    // Save the rows immediately. Only defer device-to-host copies.
-                    if (ggml_backend_buffer_is_host(t_logits->buffer)) {
+                    ggml_tensor * saved = logits_snapshot(backend_res, t_logits);
+                    if (!saved) {
                         ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                     } else {
                         logits_lazy.active  = true;
                         logits_lazy.backend = backend_res;
-                        logits_lazy.t       = t_logits;
+                        logits_lazy.t       = saved;
                         logits_lazy.row0    = n_outputs_prev;
                         logits_lazy.n       = n_outputs;
                         logits_lazy.fetched.assign(n_outputs, 0);
@@ -5000,6 +5043,10 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    if (logits_saved.buf) {
+        auto * buf = logits_saved.buf.get();
+        ret[ggml_backend_buffer_get_type(buf)].context += ggml_backend_buffer_get_size(buf);
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {

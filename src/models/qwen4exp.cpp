@@ -1359,21 +1359,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     } else if (sel->op == GGML_OP_TOP_K_MASK && sel->src[2] && sel->src[2]->op == GGML_OP_CUSTOM &&
                k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && k->ne[3] == 1 && q->ne[3] == 1 &&
                sel->ne[0] == k->ne[2] && sel->ne[1] == q->ne[2] &&
-               cparams.flash_attn && !cparams.auto_ftkm && q->ne[2] >= 512 && k->ne[2] >= 131072) {
-        // A dense mask at 300k would reserve 586 MiB even when fused into a bitmap.
-        // Keep the full set of keys for each query, but materialize only part of the mask at a time.
+               cparams.flash_attn && !cparams.auto_ftkm && q->ne[2] >= 224 && q->ne[2]*k->ne[2] >= (1LL << 26)) {
+        // The F32 scores (one per four keys) and F16 mask cost 3 bytes per
+        // query/key pair. Split at 192 and 384 MiB, keeping all keys per query.
+        // Align to 16 queries. At 224+ queries even the last tile has at least 8.
         const int64_t nt = q->ne[2];
-        const int64_t step = GGML_PAD((nt + 1)/2, 16);
+        const int64_t parts = nt*k->ne[2] >= (1LL << 27) ? 4 : 2;
+        const int64_t step = GGML_PAD((nt + parts - 1)/parts, 16);
+        ggml_tensor * idx = sel->src[2];
         for (int64_t start = 0; start < nt; start += step) {
             const int64_t len = std::min(nt - start, step);
             auto slice = [&](ggml_tensor * t) {
                 return ggml_view_2d(ctx0, t, t->ne[0], len, t->nb[1], start*t->nb[1]);
             };
-            ggml_tensor * part = ggml_top_k_mask(ctx0, sel->src[0], slice(sel->src[1]), slice(sel->src[2]),
-                                                 sel->src[3], slice(sel->src[4]));
+            auto queries = [&](ggml_tensor * t) {
+                return ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], len, t->nb[1], t->nb[2], start*t->nb[2]);
+            };
+            ggml_tensor * score = qsa_indexer_ranges(ctx0, queries(idx->src[0]), idx->src[1],
+                                                     slice(idx->src[2]), slice(idx->src[3]));
+            cb(score, "indexer_score", il);
+            ggml_tensor * top = ggml_top_k(ctx0, score, sel->src[1]->ne[0]);
+            cb(top, "indexer_top_k", il);
+            ggml_tensor * part = ggml_top_k_mask(ctx0, sel->src[0], top, score, sel->src[3], slice(sel->src[4]));
             res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, part, il});
             cb(part, "indexer_sel", il);
-            ggml_tensor * query = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], len, q->nb[1], q->nb[2], start*q->nb[2]);
+            ggml_tensor * query = queries(q);
             part = ggml_reshape_4d(ctx0, part, part->ne[0], len, 1, 1);
             cb(part, "kq_mask_qsa", il);
             auto * out = build_attn_mha(query, k, v, part, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);

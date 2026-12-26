@@ -4715,6 +4715,77 @@ struct test_gdn_gates : public test_case {
     }
 };
 
+struct test_mmq_down_ids : public test_case {
+    const bool different;
+
+    explicit test_mmq_down_ids(bool different) : different(different) {}
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::string op_desc(ggml_tensor *) override { return "MMQ_DOWN_IDS"; }
+    std::string vars() override { return VAR_TO_STR(different); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int tokens = 128;
+        auto route = [&]() {
+            return ggml_argsort_top_k(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, tokens), 8);
+        };
+        auto * ids  = route();
+        auto * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, tokens);
+        auto * wup  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 256, 256, 16);
+        auto * down = ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, 256, 128, 16);
+        auto * up   = ggml_mul_mat_id(ctx, wup, x, ids);
+        return ggml_mul_mat_id(ctx, down, up, different ? route() : ids);
+    }
+};
+
+struct test_gdn_replay_rows : public test_case {
+    const bool different;
+
+    explicit test_gdn_replay_rows(bool different) : different(different) {}
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "GDN_REPLAY_ROWS"; }
+    std::string vars() override { return VAR_TO_STR(different); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * id = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        auto * other = different ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : id;
+        ggml_set_name(id, "id");
+        auto * k  = ggml_get_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  8192, 2), id);
+        auto * v  = ggml_get_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16384, 2), other);
+        auto * gb = ggml_get_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32,   256, 2), id);
+        return ggml_concat(ctx, k, ggml_concat(ctx, v, gb, 0), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                const int32_t id = strcmp(t->name, "id") == 0 ? 1 : 0;
+                ggml_backend_tensor_set(t, &id, 0, sizeof(id));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_shared_expert_add : public test_case {
+    const int64_t tokens;
+    const bool external;
+
+    test_shared_expert_add(int64_t tokens, bool external) : tokens(tokens), external(external) {}
+    bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return "SHARED_EXPERT_ADD"; }
+    std::string vars() override { return VARS_TO_STR2(tokens, external); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * gate   = ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, tokens));
+        auto * shared = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        auto * routed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        auto * out    = ggml_add(ctx, routed, ggml_mul(ctx, shared, gate));
+        return external ? ggml_concat(ctx, out, gate, 0) : out;
+    }
+};
+
 struct test_gdn_packed_gates : public test_case {
     const int64_t tokens;
     const bool external;
@@ -4904,9 +4975,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
+    for (bool different : {false, true}) {
+        test_cases.emplace_back(new test_mmq_down_ids(different));
+        test_cases.emplace_back(new test_gdn_replay_rows(different));
+    }
+
     // Prefill GDN output norm/gate fused into the MMQ input quantization.
     for (int64_t tokens : {1, 4, 8, 64, 127, 1024}) {
         for (bool external : {false, true}) {
+            test_cases.emplace_back(new test_shared_expert_add(tokens, external));
             test_cases.emplace_back(new test_gdn_packed_gates(tokens, external));
             test_cases.emplace_back(new test_prefill_norm_gate(GGML_TYPE_Q8_0, 32, tokens, 256, external, false, false, true));
         }

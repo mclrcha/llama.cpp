@@ -455,31 +455,45 @@ void ggml_cuda_mul_mat_q(
         return !value || std::atoi(value) != 0;
     }();
     const bool nonnegative_ids = ggml_cuda_mm_ids_nonnegative(ids);
-    if (nonnegative_ids && ids_cache_enabled && dedup_bcast && !use_native_fp4 && ctx.mmvq_cache.enabled && ctx.curr_stream_no == 0) {
-        const int64_t key[8] = { ne02, ne12, n_expert_used, ne11, si1, sis1, (int64_t) mmq_get_q8_1_ds_layout(src0->type), ne10_padded };
-        // sized for the largest tile (ids_dst padding) and the smallest one (tile_spec count) so that projections with
-        // another J_best can share the buffers; their tile_spec is rebuilt by the ids helper
-        const size_t n_src1  = GGML_PAD(ne_get_rows*sizeof(int32_t), 256);
-        const size_t n_dst   = GGML_PAD((ne_get_rows + 128)*sizeof(int32_t), 256);
-        const size_t n_tspec = GGML_PAD(((ne_get_rows + 8 - 1)/8 + ne02)*sizeof(ggml_cuda_mm_id_tile_spec), 256);
-        const size_t n_q8    = ne12*n_expert_used*ne10_padded * sizeof(block_q8_1_mmq)/QK8_1_MMQ +
-            GGML_PAD(128*sizeof(block_q8_1_mmq), 512*sizeof(int));
-        GGML_ASSERT(n_q8 >= nbytes_src1_q8_1);
-        GGML_ASSERT(J_best >= 8 && J_best <= 128);
+    if (nonnegative_ids && ids_cache_enabled && !use_native_fp4 && ctx.mmvq_cache.enabled && ctx.curr_stream_no == 0) {
         auto & cache = ctx.mmq_ids_cache;
-        const bool hit = cache.hit(ids, src1, key) && cache.size >= n_src1 + n_dst + n_tspec + n_q8;
-        char * buf = hit ? static_cast<char *>(cache.data) : cache.get(n_src1 + n_dst + n_tspec + n_q8, stream);
-        if (buf) {
-            ids_src1_d  = (int32_t *) buf;
-            ids_dst_d   = (int32_t *) (buf + n_src1);
-            tile_spec_d = (ggml_cuda_mm_id_tile_spec *) (buf + n_src1 + n_dst);
-            src1_q8_1_d = buf + n_src1 + n_dst + n_tspec;
-            ids_cached  = hit && cache.J == J_best;
-            q8_cached   = hit;
-            if (!hit) {
-                cache.set(ids, src1, key);
+        // Size for the largest tile (ids_dst padding) and smallest tile (tile_spec count).
+        const size_t n_src1 = GGML_PAD(ne_get_rows*sizeof(int32_t), 256);
+        const size_t n_dst  = GGML_PAD((ne_get_rows + 128)*sizeof(int32_t), 256);
+        if (dedup_bcast) {
+            const int64_t key[8] = { ne02, ne12, n_expert_used, ne11, si1, sis1, (int64_t) mmq_get_q8_1_ds_layout(src0->type), ne10_padded };
+            const size_t n_tspec = GGML_PAD(((ne_get_rows + 8 - 1)/8 + ne02)*sizeof(ggml_cuda_mm_id_tile_spec), 256);
+            const size_t n_q8    = ne12*n_expert_used*ne10_padded * sizeof(block_q8_1_mmq)/QK8_1_MMQ +
+                GGML_PAD(128*sizeof(block_q8_1_mmq), 512*sizeof(int));
+            GGML_ASSERT(n_q8 >= nbytes_src1_q8_1);
+            GGML_ASSERT(J_best >= 8 && J_best <= 128);
+            const size_t size = n_src1 + n_dst + n_tspec + n_q8;
+            const bool hit = cache.hit(ids, src1, key) && cache.size >= size;
+            char * buf = hit ? static_cast<char *>(cache.data) : cache.get(size, stream);
+            if (buf) {
+                ids_src1_d  = (int32_t *) buf;
+                ids_dst_d   = (int32_t *) (buf + n_src1);
+                tile_spec_d = (ggml_cuda_mm_id_tile_spec *) (buf + n_src1 + n_dst);
+                src1_q8_1_d = buf + n_src1 + n_dst + n_tspec;
+                ids_cached  = hit && cache.J == J_best;
+                q8_cached   = hit;
+                if (!hit) {
+                    cache.set(ids, src1, key);
+                }
+                cache.J = J_best;
             }
-            cache.J = J_best;
+        } else if (GGML_CUDA_CC_IS_RDNA4(cc) && ne11 == n_expert_used && sis1 == n_expert_used &&
+                cache.valid && cache.J == J_best && cache.key[0] == ne02 && cache.key[1] == ne12 &&
+                cache.key[2] == n_expert_used && cache.key[4] == si1 &&
+                ggml_hip_mmvq_cache::same_data(cache.ids, ids)) {
+            // The input row of a dense down projection is token*experts_used + slot,
+            // exactly the cached destination row. Requantize the new activations.
+            char * buf  = static_cast<char *>(cache.data);
+            ids_dst_d   = (int32_t *) (buf + n_src1);
+            ids_src1_d  = ids_dst_d;
+            tile_spec_d = (ggml_cuda_mm_id_tile_spec *) (buf + n_src1 + n_dst);
+            src1_q8_1_d = src1_q8_1.alloc(nbytes_src1_q8_1);
+            ids_cached  = true;
         }
     }
 #endif

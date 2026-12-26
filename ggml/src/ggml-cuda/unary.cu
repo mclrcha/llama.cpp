@@ -101,6 +101,21 @@ static __device__ __forceinline__ float op_softplus(float x) {
 }
 
 #if defined(GGML_USE_HIP)
+static __global__ void shared_expert_add(const float * gate, const float * shared, const float * routed, float * dst) {
+    // Preserve the intermediate rounding of the standalone product.
+#pragma clang fp contract(off)
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float value = shared[i] * op_sigmoid(gate[i/2048]);
+    dst[i] = routed[i] + value;
+}
+
+void ggml_cuda_shared_expert_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate,
+        const ggml_tensor * shared, const ggml_tensor * routed, ggml_tensor * dst) {
+    const ggml_cuda_kernel_launch_params params(dim3(dst->ne[1]*8), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(shared_expert_add, params, (const float *) gate->data, (const float *) shared->data,
+        (const float *) routed->data, (float *) dst->data);
+}
+
 static __global__ void gdn_packed_gates(const float * alpha, const float * b, const float * dt, const float * a,
         float * gate, float * beta, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

@@ -2362,8 +2362,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer_gather(1089, n));
     }
     test_cases.emplace_back(new test_lightning_indexer_gather(16448, 4));
-    for (const int n : { 8, 17, 128 }) {
-        for (const int kv : { 63, 64, 1089, 16448 }) {
+    for (const int n : { 8, 17, 32, 33, 128 }) {
+        for (const int kv : { 63, 64, 128, 129, 1089, 16448 }) {
             test_cases.emplace_back(new test_lightning_indexer_ranges(kv, n));
         }
     }

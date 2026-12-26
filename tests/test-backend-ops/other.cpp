@@ -1876,6 +1876,28 @@ struct test_hc_post_rms : public test_dsv4_hc_post {
     }
 };
 
+// Keep both the strided injection view and the output of the up projection.
+struct test_hc_q8 : public test_dsv4_hc_post {
+    explicit test_hc_q8(int64_t n) : test_dsv4_hc_post(2048, n, true, true, false, GGML_TYPE_F32, true) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_Q8"; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * post   = test_dsv4_hc_post::build_graph(ctx);
+        auto * weight = ggml_new_tensor_2d(ctx, type, n_embd, hc);
+        auto * norm   = ggml_mul(ctx, ggml_rms_norm(ctx, post, 1e-6f), weight);
+        auto * flat   = ggml_reshape_2d(ctx, norm, n_embd*hc, n_tokens);
+        auto * down   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, 260);
+        auto * up     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 512);
+        auto * scaled = ggml_scale(ctx, ggml_mul_mat(ctx, down, flat), 0.25f);
+        auto * lo     = ggml_view_2d(ctx, scaled, 256, n_tokens, scaled->nb[1], 0);
+        auto * gate   = ggml_mul_mat(ctx, up, ggml_silu(ctx, lo));
+        auto * inject = ggml_view_2d(ctx, scaled, 4, n_tokens, scaled->nb[1], 256*sizeof(float));
+        return ggml_concat(ctx, gate, inject, 0);
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -3999,6 +4021,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     for (int n : { 1, 4, 17, 256 }) {
         test_cases.emplace_back(new test_hc_post_rms(n));
+    }
+    for (int n : { 1, 2, 3, 4, 5, 64, 257 }) {
+        test_cases.emplace_back(new test_hc_q8(n));
     }
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));

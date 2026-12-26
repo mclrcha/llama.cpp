@@ -5,6 +5,31 @@
 #include "dequantize.cuh"
 #include "convert.cuh"
 
+#if defined(GGML_USE_HIP)
+// One pending row per tensor. Keep distinct copies because the subsequent
+// recurrent update can overwrite the cache while other waves still read it.
+static __global__ void get_rows_replay(
+        const int32_t * id, const float * keys, const float * values, const float * gates,
+        float * k, float * v, float * gb) {
+    const size_t row = id[0];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 8192) {
+        k[i] = keys[row*8192 + i];
+    } else if (i < 24576) {
+        v[i-8192] = values[row*16384 + i-8192];
+    } else {
+        gb[i-24576] = gates[row*256 + i-24576];
+    }
+}
+
+void ggml_cuda_get_rows_replay(ggml_backend_cuda_context & ctx, ggml_tensor * k, ggml_tensor * v, ggml_tensor * gb) {
+    const ggml_cuda_kernel_launch_params params(dim3((8192 + 16384 + 256)/256), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(get_rows_replay, params, (const int32_t *) k->src[1]->data,
+        (const float *) k->src[0]->data, (const float *) v->src[0]->data, (const float *) gb->src[0]->data,
+        (float *) k->data, (float *) v->data, (float *) gb->data);
+}
+#endif
+
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
         const void * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,

@@ -562,6 +562,86 @@ static __global__ void lightning_indexer_kernel_tile(
 }
 
 #if defined(GGML_USE_HIP)
+// Qwen4 indexer: a block scores 32 queries against 128 keys. Transpose 16
+// components at a time in LDS. Each lane reuses eight keys across two queries
+// and all four heads, with the same FP16 key rounding and FP32 FMA order as
+// lightning_indexer_kernel_tile.
+static __global__ void __launch_bounds__(256) indexer_ranges_rdna4(
+        const float4 * __restrict__ q, const float4 * __restrict__ k, const float * __restrict__ weights,
+        const int32_t * __restrict__ ranges, float * __restrict__ dst, int n_tokens, int n_pool) {
+    const int tid = threadIdx.x;
+    const int key0 = blockIdx.x * 128;
+    const int token0 = blockIdx.y * 32;
+    const int row = tid/4;
+    const int col = tid%4;
+    // Pad by eight so that the four float4 loads of each row use separate banks on store.
+    __shared__ float ks[16][128 + 8];
+    __shared__ float qs[16][128 + 8];
+    float sums[2][4][8] = {};
+#pragma unroll 1
+    for (int base = 0; base < 32; base += 4) {
+        float4 kv[2], qv[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int key  = key0 + row + i*64;
+            const int head = token0*4 + row + i*64;
+            kv[i] = key  < n_pool     ? k[size_t(key)*32 + base + col] : float4{};
+            qv[i] = head < n_tokens*4 ? q[head*32 + base + col] : float4{};
+        }
+        if (base > 0) {
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = row + i*64;
+            ks[4*col + 0][r] = __half2float(__float2half(kv[i].x));
+            ks[4*col + 1][r] = __half2float(__float2half(kv[i].y));
+            ks[4*col + 2][r] = __half2float(__float2half(kv[i].z));
+            ks[4*col + 3][r] = __half2float(__float2half(kv[i].w));
+            qs[4*col + 0][r] = qv[i].x;
+            qs[4*col + 1][r] = qv[i].y;
+            qs[4*col + 2][r] = qv[i].z;
+            qs[4*col + 3][r] = qv[i].w;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float x = qs[d][(tid/16 + t*16)*4 + h];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        sums[t][h][j] = fmaf(ks[d][tid%16 + j*16], x, sums[t][h][j]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int token = token0 + tid/16 + t*16;
+        if (token >= n_tokens) {
+            continue;
+        }
+        const int begin = ranges[2*token];
+        const int end   = ranges[2*token + 1];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int key = key0 + tid%16 + j*16;
+            if (key < n_pool) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    score += fmaxf(sums[t][h][j], 0.0f) * weights[token*4 + h];
+                }
+                dst[size_t(token)*n_pool + key] = score + (key >= begin && key < end ? 0.0f : -INFINITY);
+            }
+        }
+    }
+}
+
 bool ggml_cuda_indexer_ranges_supported(const ggml_tensor * dst) {
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
@@ -585,6 +665,15 @@ void ggml_cuda_indexer_ranges(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const auto * k = dst->src[1];
     const auto * w = dst->src[2];
     const auto * m = dst->src[3];
+    if (dst->ne[1] >= 32 && dst->ne[0] >= 128 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) &&
+            ggml_cuda_is_aligned(q, alignof(float4)) && ggml_cuda_is_aligned(k, alignof(float4))) {
+        const dim3 grid((dst->ne[0] + 127)/128, (dst->ne[1] + 31)/32);
+        indexer_ranges_rdna4<<<grid, 256, 0, ctx.stream()>>>(
+            (const float4 *) q->data, (const float4 *) k->data, (const float *) w->data,
+            (const int32_t *) m->data, (float *) dst->data, dst->ne[1], dst->ne[0]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const dim3 grid((dst->ne[0] + 63)/64, (dst->ne[1] + LIGHTNING_INDEXER_TILE_TOKENS - 1)/LIGHTNING_INDEXER_TILE_TOKENS);
     lightning_indexer_kernel_tile<8, 64, 128, 4, GGML_TYPE_F32, true><<<grid, dim3(32, 8), 0, ctx.stream()>>>(
         (const float *) q->data, (const char *) k->data, (const float *) w->data, (const half *) m->data,

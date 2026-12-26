@@ -3,6 +3,10 @@
 #include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#if defined(GGML_USE_HIP)
+#include "quantize-types.cuh"
+#include "unary.cuh"
+#endif
 
 
 static constexpr int DSV4_HC = 4;
@@ -119,11 +123,50 @@ static __global__ void hc_pre_gated_rdna4(const float * x, const float * gate, f
     dst[i] = scale * sum;
 }
 
+// Match quantize_q8_1, including the sum of the unquantized inputs.
+static __device__ __forceinline__ void hc_store_mmvq(block_q8_1 * out, int i, float value) {
+    const float amax = warp_reduce_max<QK8_1>(fabsf(value));
+    const float sum  = warp_reduce_sum<QK8_1>(value);
+    const float d = amax / 127.0f;
+    out[i / QK8_1].qs[i % QK8_1] = amax == 0.0f ? 0 : roundf(value / d);
+    if (i % QK8_1 == 0) {
+        out[i / QK8_1].ds = make_half2(d, sum);
+    }
+}
+
+// Keep all 260 scaled values for the injection view. The up projection uses
+// only the first 256 after SiLU, padded to the MMVQ row stride.
+static __global__ void hc_silu_rdna4(const float * x, float * scaled, float * act, block_q8_1 * out,
+                                     float scale, float bias) {
+    const int row = blockIdx.x;
+    const int i = threadIdx.x;
+    const int j = row*260 + i;
+    const float s = scale * x[j] + bias;
+    scaled[j] = s;
+    if (i < 4) {
+        scaled[j + 256] = scale * x[j + 256] + bias;
+    }
+    const float value = ggml_cuda_op_silu_single(s);
+    act[row*256 + i] = value;
+    hc_store_mmvq(out, row*MATRIX_ROW_PADDING + i, value);
+    for (int k = 256; k < MATRIX_ROW_PADDING; k += 256) {
+        hc_store_mmvq(out, row*MATRIX_ROW_PADDING + k + i, 0.0f);
+    }
+}
+
+void ggml_cuda_op_hc_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale, ggml_tensor * silu, void * mmvq) {
+    const ggml_cuda_kernel_launch_params params(dim3(scale->ne[1]), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(hc_silu_rdna4, params, (const float *) scale->src[0]->data,
+        (float *) scale->data, (float *) silu->data, (block_q8_1 *) mmvq,
+        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1));
+}
+
 // Four contiguous streams, one block per stream and token. Keep the 1024-thread RMS reduction order
 // while writing both the residual (used again by HC_POST) and the input to the down projection.
+template<typename T>
 static __global__ void hc_post_rms_rdna4(
         const float * x, const float * residual, const float * post, const float * weight, float * dst, float * norm,
-        const int64_t sp1, const float gate_out, const float eps) {
+        const int64_t sp1, const float gate_out, const float eps, T * out) {
     const int row = blockIdx.x;
     const int it = row/4;
     const int i = threadIdx.x;
@@ -141,18 +184,48 @@ static __global__ void hc_post_rms_rdna4(
     const float squares = fmaf(b, b, a*a);
     const float sum = block_reduce<block_reduce_method::SUM, 1024>(squares, sums);
     const float scale = rsqrtf(sum / 2048.0f + eps);
-    norm[base] = scale * a * weight[col];
-    norm[base + 1024] = scale * b * weight[col + 1024];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int offset = col + j*1024;
+        float value;
+        {
+#pragma clang fp contract(off)
+            value = scale * (j == 0 ? a : b) * weight[offset];
+        }
+        norm[base + j*1024] = value;
+        if constexpr (std::is_same_v<T, block_q8_1>) {
+            hc_store_mmvq(out, it*8192 + offset, value);
+        } else if constexpr (std::is_same_v<T, block_q8_1_mmq>) {
+            // MMQ D4 uses FP32 scales and transposed blocks of 128 values.
+            const float amax = warp_reduce_max<32>(fabsf(value));
+            const float inv = 127.0f / amax;
+            auto & block = out[(offset/128)*(gridDim.x/4) + it];
+            block.qs[offset%128] = amax == 0.0f ? 0 : roundf(value * inv);
+            if (offset%32 == 0) {
+                block.d4[offset%128/32] = 1.0f / inv;
+            }
+        }
+    }
 }
 
-void ggml_cuda_op_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul) {
+void ggml_cuda_op_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul,
+                              void * mmvq, void * mmq) {
     const ggml_tensor * post = dst->src[2]->src[0]->src[0];
     const ggml_tensor * norm = mul->src[0];
     const ggml_cuda_kernel_launch_params params(dim3(dst->ne[2]*4), dim3(1024), 0, ctx.stream());
-    ggml_cuda_kernel_launch(hc_post_rms_rdna4, params,
+    auto launch = [&](auto * out) {
+        ggml_cuda_kernel_launch(hc_post_rms_rdna4<std::remove_pointer_t<decltype(out)>>, params,
             (const float *) dst->src[0]->data, (const float *) dst->src[1]->data, (const float *) post->data,
             (const float *) mul->src[1]->data, (float *) dst->data, (float *) mul->data,
-            int64_t(post->nb[1]/sizeof(float)), ggml_get_op_params_f32(dst->src[2], 0), ggml_get_op_params_f32(norm, 0));
+            int64_t(post->nb[1]/sizeof(float)), ggml_get_op_params_f32(dst->src[2], 0), ggml_get_op_params_f32(norm, 0), out);
+    };
+    if (mmvq) {
+        launch((block_q8_1 *) mmvq);
+    } else if (mmq) {
+        launch((block_q8_1_mmq *) mmq);
+    } else {
+        launch((void *) nullptr);
+    }
 }
 #endif
 

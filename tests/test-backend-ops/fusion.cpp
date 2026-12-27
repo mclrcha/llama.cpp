@@ -5039,17 +5039,54 @@ struct test_shared_expert_add : public test_case {
     const int64_t tokens;
     const bool external;
 
-    test_shared_expert_add(int64_t tokens, bool external) : tokens(tokens), external(external) {}
+    const bool project;
+
+    test_shared_expert_add(int64_t tokens, bool external, bool project = false) :
+        tokens(tokens), external(external), project(project) {}
     bool run_whole_graph() override { return true; }
     std::string op_desc(ggml_tensor *) override { return "SHARED_EXPERT_ADD"; }
-    std::string vars() override { return VARS_TO_STR2(tokens, external); }
+    std::string vars() override { return VARS_TO_STR3(tokens, external, project); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto * gate   = ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, tokens));
-        auto * shared = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        auto * shared = project ?
+            ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 2048),
+                              ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, tokens)) :
+            ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
         auto * routed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
         auto * out    = ggml_add(ctx, routed, ggml_mul(ctx, shared, gate));
-        return external ? ggml_concat(ctx, out, gate, 0) : out;
+        return external ? ggml_concat(ctx, out, project ? shared : gate, 0) : out;
+    }
+};
+
+// HC mixing reads the normalized tensor twice. An extra consumer requires
+// every normalized channel to remain available after the projections.
+struct test_hc_mix_q8 : public test_case {
+    const int64_t tokens;
+    const bool reuse;
+
+    test_hc_mix_q8(int64_t tokens, bool reuse) : tokens(tokens), reuse(reuse) {}
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::string op_desc(ggml_tensor *) override { return "HC_MIX_Q8"; }
+    std::string vars() override { return VARS_TO_STR2(tokens, reuse); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        auto * res   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, tokens);
+        auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, tokens);
+        auto * post  = ggml_dsv4_hc_post(ctx, x, res, ggml_scale(ctx, ggml_sigmoid(ctx, input), 2.0f), nullptr);
+        auto * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+        auto * norm  = ggml_mul(ctx, ggml_rms_norm(ctx, post, 1.e-6f), gamma);
+        auto * flat  = ggml_reshape_2d(ctx, norm, 8192, tokens);
+        auto * down  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, 260), flat);
+        auto * scale = ggml_scale_bias(ctx, down, 0.25f, 0.125f);
+        auto * act   = ggml_silu(ctx, ggml_view_2d(ctx, scale, 256, tokens, scale->nb[1], 0));
+        auto * gate  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 8192), act);
+        auto * pre   = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, flat, 2048, 4, tokens),
+                                               ggml_reshape_3d(ctx, gate, 2048, 4, tokens), 0.25f);
+        auto * both  = ggml_concat(ctx, pre, scale, 0);
+        return ggml_concat(ctx, both, reuse ? flat : ggml_reshape_2d(ctx, post, 8192, tokens), 0);
     }
 };
 
@@ -5290,6 +5327,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     for (int64_t tokens : {2, 3, 4, 5}) {
         test_cases.emplace_back(new test_shared_expert_q8(tokens));
+    }
+
+    for (bool reuse : {false, true}) {
+        for (int64_t tokens : {3, 4, 5}) {
+            test_cases.emplace_back(new test_shared_expert_add(tokens, reuse, true));
+        }
+        for (int64_t tokens : {127, 128, 129, 256}) {
+            test_cases.emplace_back(new test_hc_mix_q8(tokens, reuse));
+        }
     }
 
     // Prefill GDN output norm/gate fused into the MMQ input quantization.

@@ -717,8 +717,8 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
                 part += sA[t*(C + 4) + 4*m + p] * xs[m];
             }
         }
-        part += ggml_cuda_shfl_xor(part, 1, WARP_SIZE);
-        part += ggml_cuda_shfl_xor(part, 2, WARP_SIZE);
+        part += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(part);
+        part += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(part);
         if (t > col && (t % 4) == p) {
             xs[t/4] = -part;
         }
@@ -727,17 +727,28 @@ gated_delta_net_chunk_prepare(const float * q, const float * k, const float * v,
     half * KT    = (half *) (out + off_KT);
     half * KT_lo = (half *) (out + off_KT_lo);
     const float gC = sgam[C - 1];
+    // All reads of A have finished at this barrier. Reuse its region and K's
+    // for the two halves of the decayed key. Read consecutive channels and
+    // transpose in LDS so both global loads and stores are contiguous.
+    __syncthreads();
 #pragma unroll 8
     for (int e = tid; e < C*D; e += 256) {
-        const int i = e / C, t = e % C;
-        const half kv = sK[t*LK + i];
-        sKT[i*LT + t] = kv;
-        // Preserve the key residual for the persistent state update.
+        const int t = e / D, i = e % D;
         const int64_t tt = t0 + t;
-        const float k0 = tt < n_tokens ? k[iq3*sq3 + tt*sq2 + iq1*sq1 + i] : 0.0f;
+        const float kv = k[iq3*sq3 + (tt < n_tokens ? tt : t_last)*sq2 + iq1*sq1 + i];
+        const float k0 = tt < n_tokens ? kv : 0.0f;
         const float kt = expf(sb[C - 1] - sb[t])*k0;
-        KT[i*C + t] = __float2half(kt);
-        KT_lo[i*C + t] = __float2half(kt - __half2float(KT[i*C + t]));
+        const half hi = __float2half(kt);
+        sKT[i*LT + t] = __float2half((tt < n_tokens ? 1.0f : 0.0f)*kv);
+        sK[i*LT + t] = hi;
+        sT1[i*LT + t] = __float2half(kt - __half2float(hi));
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = 8*tid; e < C*D; e += 8*256) {
+        const int t = e % C, i = e / C;
+        ggml_cuda_memcpy_1<16>(KT + e, sK + i*LT + t);
+        ggml_cuda_memcpy_1<16>(KT_lo + e, sT1 + i*LT + t);
     }
     __syncthreads();
     // V^T into region 0 (K is no longer needed); T diag(beta gamma) and T diag(beta) into region 2 (A is no longer needed).

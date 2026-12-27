@@ -113,10 +113,11 @@ static __global__ void dsv4_hc_comb_f32(
 // Qwen4 HC_UP [256, 8192]. All four gates of a channel are consumed
 // together. Stage 16 rows from each stream once for the block, then
 // reduce the four sigmoid products in registers, keeping the MMQ order.
-template<int nw>
+template<int nw, bool compact>
 static __global__ void __launch_bounds__(nw*32) hc_up_mmq_rdna4(
         const block_q8_0 * __restrict__ w, const block_q8_1_mmq * __restrict__ y,
-        const float * __restrict__ x, float * __restrict__ dst, float scale, int nt) {
+        const float * __restrict__ x, float * __restrict__ dst, float scale, int nt,
+        const float * __restrict__ rms, const float * __restrict__ weight) {
 #if defined(RDNA4)
     using namespace ggml_cuda_mma;
     using in = tile<16, 8, int, DATA_LAYOUT_I_MAJOR>;
@@ -175,6 +176,17 @@ static __global__ void __launch_bounds__(nw*32) hc_up_mmq_rdna4(
         float v[8];
         ggml_cuda_memcpy_1<16>(v,     x + (t*4 + h)*2048 + col);
         ggml_cuda_memcpy_1<16>(v + 4, x + (t*4 + h)*2048 + col + 4);
+        if constexpr (compact) {
+            // Recover the exact FP32 values only when HC_PRE consumes them.
+            const float factor = rms[t*4 + h];
+            float gamma[8];
+            ggml_cuda_memcpy_1<16>(gamma,     weight + h*2048 + col);
+            ggml_cuda_memcpy_1<16>(gamma + 4, weight + h*2048 + col + 4);
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                v[l] = factor * v[l] * gamma[l];
+            }
+        }
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
             out[l] += v[l] * (1.0f / (1.0f + expf(-sum[h][l])));
@@ -187,7 +199,7 @@ static __global__ void __launch_bounds__(nw*32) hc_up_mmq_rdna4(
     ggml_cuda_memcpy_1<16>(dst + t*2048 + col,     out);
     ggml_cuda_memcpy_1<16>(dst + t*2048 + col + 4, out + 4);
 #else
-    GGML_UNUSED_VARS(w, y, x, dst, scale, nt);
+    GGML_UNUSED_VARS(w, y, x, dst, scale, nt, rms, weight);
     NO_DEVICE_CODE;
 #endif
 }
@@ -223,7 +235,7 @@ static __global__ void hc_silu_mmq_rdna4(const float * x, float * scaled, block_
 }
 
 void ggml_cuda_hc_up_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre,
-                         const ggml_tensor * scale) {
+                         const ggml_tensor * scale, const ggml_tensor * norm) {
     const auto * a = mm->src[1];
     const int nt = a->ne[1];
     ggml_cuda_pool_alloc<block_q8_1_mmq> temp(ctx.pool(), size_t(nt)*MATRIX_ROW_PADDING/QK8_1_MMQ);
@@ -236,9 +248,12 @@ void ggml_cuda_hc_up_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm
     }
     CUDA_CHECK(cudaGetLastError());
     constexpr int nw = 8;
-    hc_up_mmq_rdna4<nw><<<dim3(128, (nt + 16*nw - 1)/(16*nw)), dim3(32, nw), 0, ctx.stream()>>>(
-        (const block_q8_0 *) mm->src[0]->data, temp.get(), (const float *) pre->src[0]->data,
-        (float *) pre->data, ggml_get_op_params_f32(pre, 0), nt);
+    const auto kernel = norm ? hc_up_mmq_rdna4<nw, true> : hc_up_mmq_rdna4<nw, false>;
+    const auto * residual = norm ? norm->src[0]->src[0] : pre->src[0];
+    kernel<<<dim3(128, (nt + 16*nw - 1)/(16*nw)), dim3(32, nw), 0, ctx.stream()>>>(
+        (const block_q8_0 *) mm->src[0]->data, temp.get(), (const float *) residual->data,
+        (float *) pre->data, ggml_get_op_params_f32(pre, 0), nt, norm ? (const float *) norm->data + nt*(8192 - 4) : nullptr,
+        norm ? (const float *) norm->src[1]->data : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -290,7 +305,7 @@ void ggml_cuda_op_hc_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale, 
 
 // Four contiguous streams, one block per stream and token. Keep the 1024-thread RMS reduction order
 // while writing both the residual (used again by HC_POST) and the input to the down projection.
-template<typename T>
+template<typename T, bool compact = false>
 static __global__ void hc_post_rms_rdna4(
         const float * x, const float * residual, const float * post, const float * weight, float * dst, float * norm,
         const int64_t sp1, const float gate_out, const float eps, T * out) {
@@ -311,6 +326,12 @@ static __global__ void hc_post_rms_rdna4(
     const float squares = fmaf(b, b, a*a);
     const float sum = block_reduce<block_reduce_method::SUM, 1024>(squares, sums);
     const float scale = rsqrtf(sum / 2048.0f + eps);
+    if constexpr (compact) {
+        // Reserve the tail of the norm allocation for four factors per token.
+        if (i == 0) {
+            norm[gridDim.x*(2048 - 1) + row] = scale;
+        }
+    }
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int offset = col + j*1024;
@@ -319,7 +340,9 @@ static __global__ void hc_post_rms_rdna4(
 #pragma clang fp contract(off)
             value = scale * (j == 0 ? a : b) * weight[offset];
         }
-        norm[base + j*1024] = value;
+        if constexpr (!compact) {
+            norm[base + j*1024] = value;
+        }
         if constexpr (std::is_same_v<T, block_q8_1>) {
             hc_store_mmvq(out, it*8192 + offset, value);
         } else if constexpr (std::is_same_v<T, block_q8_1_mmq>) {
@@ -329,22 +352,27 @@ static __global__ void hc_post_rms_rdna4(
 }
 
 void ggml_cuda_op_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul,
-                              void * mmvq, void * mmq) {
+                              void * mmvq, void * mmq, bool compact) {
     const ggml_tensor * post = dst->src[2]->src[0]->src[0];
     const ggml_tensor * norm = mul->src[0];
     const ggml_cuda_kernel_launch_params params(dim3(dst->ne[2]*4), dim3(1024), 0, ctx.stream());
-    auto launch = [&](auto * out) {
-        ggml_cuda_kernel_launch(hc_post_rms_rdna4<std::remove_pointer_t<decltype(out)>>, params,
+    auto launch = [&](auto * out, auto mode) {
+        const auto kernel = hc_post_rms_rdna4<std::remove_pointer_t<decltype(out)>, decltype(mode)::value>;
+        ggml_cuda_kernel_launch(kernel, params,
             (const float *) dst->src[0]->data, (const float *) dst->src[1]->data, (const float *) post->data,
             (const float *) mul->src[1]->data, (float *) dst->data, (float *) mul->data,
             int64_t(post->nb[1]/sizeof(float)), ggml_get_op_params_f32(dst->src[2], 0), ggml_get_op_params_f32(norm, 0), out);
     };
     if (mmvq) {
-        launch((block_q8_1 *) mmvq);
+        launch((block_q8_1 *) mmvq, std::false_type{});
     } else if (mmq) {
-        launch((block_q8_1_mmq *) mmq);
+        if (compact) {
+            launch((block_q8_1_mmq *) mmq, std::true_type{});
+        } else {
+            launch((block_q8_1_mmq *) mmq, std::false_type{});
+        }
     } else {
-        launch((void *) nullptr);
+        launch((void *) nullptr, std::false_type{});
     }
 }
 #endif

@@ -1978,10 +1978,11 @@ mul_mat_vec_q_mixed_rdna4(const void * up, const void * gate, const block_q8_1 *
 #if defined(GGML_USE_HIP)
 // Reuse activations across rows and unroll weight loads, as in the Vulkan matvec shaders.
 template <int n_tokens, int rows_per_wave, int vdr = n_tokens == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ, int unroll_factor = 4,
-          bool scale_hc = false>
+          bool scale_hc = false, bool shared_add = false>
 static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_rdna4_rows(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
-                          float * __restrict__ dst, int ncols, int nrows, int stride_y, int block,
-                          float scale = 1.0f, float bias = 0.0f) {
+                          float * dst, int ncols, int nrows, int stride_y, int block,
+                          float scale = 1.0f, float bias = 0.0f,
+                          const float * gate = nullptr, const float * routed = nullptr) {
     const int row = block * (4 * rows_per_wave) + threadIdx.y * rows_per_wave;
     if (row >= nrows) {
         return;
@@ -2017,7 +2018,16 @@ static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_rdna4_rows(const bl
         for (int t = 0; t < n_tokens; ++t) {
             sum[t][r] = warp_reduce_sum<32>(sum[t][r]);
             if (lane == 0 && row + r < nrows) {
-                dst[t * nrows + row + r] = scale_hc ? scale * sum[t][r] + bias : sum[t][r];
+                const int idx = t * nrows + row + r;
+                if constexpr (shared_add) {
+                    // Match shared_expert_add, including the rounding before the residual add.
+#pragma clang fp contract(off)
+                    const float weight = 1.0f / (1.0f + expf(-gate[t]));
+                    const float value = sum[t][r] * weight;
+                    dst[idx] = routed[idx] + value;
+                } else {
+                    dst[idx] = scale_hc ? scale * sum[t][r] + bias : sum[t][r];
+                }
             }
         }
     }
@@ -2280,6 +2290,24 @@ static __global__ void __launch_bounds__(512) hc_up_q8_rdna4(
             q[index/32].ds = make_half2(d, total);
         }
     }
+}
+
+// Four-token Qwen4 verification. The routed residual may be updated in place.
+static __global__ void __launch_bounds__(128)
+qwen4_shared_add_rdna4(const block_q8_0 * __restrict__ w, const block_q8_1 * __restrict__ x,
+                       const float * gate, const float * routed, float * dst) {
+    mul_mat_vec_q8_0_q8_1_rdna4_rows<4, 2, VDR_Q8_0_Q8_1_MMVQ, 2, false, true>(w, x, dst, 512, 2048,
+        GGML_PAD(512, MATRIX_ROW_PADDING)/QK8_1, blockIdx.x, 1.0f, 0.0f, gate, routed);
+}
+
+void ggml_cuda_mmvq_shared_add(ggml_backend_cuda_context & ctx, const ggml_tensor * shared,
+                               const ggml_tensor * gate, const ggml_tensor * routed, ggml_tensor * dst) {
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
+    const auto * y = (const block_q8_1 *) mmvq_get_src1_q8_1(ctx, shared->src[1], tmp, ctx.stream());
+    qwen4_shared_add_rdna4<<<256, dim3(32, 4), 0, ctx.stream()>>>(
+        (const block_q8_0 *) shared->src[0]->data, y, (const float *) gate->data,
+        (const float *) routed->data, (float *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_hc_up_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre,

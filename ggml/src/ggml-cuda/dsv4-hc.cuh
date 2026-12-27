@@ -12,8 +12,8 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
         const ggml_tensor * base, ggml_tensor * dst);
 #if defined(GGML_USE_HIP)
 void ggml_cuda_op_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul,
-                              void * mmvq, void * mmq);
+                              void * mmvq, void * mmq, bool compact = false);
 void ggml_cuda_hc_up_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre,
-                         const ggml_tensor * scale);
+                         const ggml_tensor * scale, const ggml_tensor * norm = nullptr);
 void ggml_cuda_op_hc_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale, ggml_tensor * silu, void * mmvq);
 #endif

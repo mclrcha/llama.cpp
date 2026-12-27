@@ -2033,9 +2033,11 @@ static bool ggml_cuda_hc_rms_enabled(const ggml_backend_cuda_context & ctx) {
     return enabled && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc);
 }
 
+static bool ggml_cuda_try_compact_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i);
+
 // HC normalization writes [2048,4,T]. Cache its projection input as [8192,T]
 // so that MMVQ/MMQ can use the copy directly after the two reshapes.
-static void ggml_cuda_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+static int ggml_cuda_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     auto * post = graph->nodes[i + 2];
     auto * mul  = graph->nodes[i + 4];
     void * mmvq = nullptr;
@@ -2058,7 +2060,10 @@ static void ggml_cuda_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_cgraph *
                 if (flat->ne[1] <= 4) {
                     mmvq = ctx.mmvq_cache.reserve(flat);
                 } else if (mmq_enabled && flat->ne[1] >= 64) {
-                    const size_t bytes = (size_t(flat->ne[1])*64 + 128)*sizeof(block_q8_1_mmq);
+                    if (ggml_cuda_try_compact_hc(ctx, graph, i)) {
+                        return 13;
+                    }
+                    const size_t bytes = ggml_cuda_mul_mat_q_src1_nbytes(next->src[0], flat);
                     const int slot = (ctx.mmq_cache.last + 1) % ggml_hip_mmq_cache::nslots;
                     mmq = ctx.mmq_cache.reserve(slot, flat, MMQ_Q8_1_DS_LAYOUT_D4, bytes, ctx.stream());
                 }
@@ -2066,6 +2071,7 @@ static void ggml_cuda_hc_post_rms(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
     }
     ggml_cuda_op_hc_post_rms(ctx, post, mul, mmvq, mmq);
+    return 4;
 }
 
 // Qwen4 Z can be a strided slice of QKVZ. Each token still holds a contiguous set of 32 heads.
@@ -3183,8 +3189,7 @@ static bool ggml_cuda_try_q6_k_rows(ggml_backend_cuda_context & ctx, ggml_cgraph
     return true;
 }
 
-static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i,
-                                 const ggml_tensor * scale = nullptr) {
+static bool ggml_cuda_can_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     const auto * mm = graph->nodes[i];
     const auto * w = mm->src[0];
     const auto * act = mm->src[1];
@@ -3213,6 +3218,17 @@ static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * g
             !ggml_cuda_check_fusion_memory_ranges(graph, i, 3, &output, 1, act, true)) {
         return false;
     }
+    return true;
+}
+
+static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i,
+                                 const ggml_tensor * scale = nullptr) {
+    if (!ggml_cuda_can_hc_up(ctx, graph, i)) {
+        return false;
+    }
+    const auto * mm = graph->nodes[i];
+    auto * pre = graph->nodes[i+2];
+    const bool pp = mm->src[1]->ne[1] >= 128;
     if (pp) {
         ggml_cuda_hc_up_mmq(ctx, mm, pre, scale);
     } else {
@@ -3221,14 +3237,14 @@ static bool ggml_cuda_try_hc_up(ggml_backend_cuda_context & ctx, ggml_cgraph * g
     return true;
 }
 
-static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, bool with_down = false) {
+static bool ggml_cuda_can_hc_silu(ggml_cgraph * graph, int i) {
     ggml_tensor * scale = graph->nodes[i];
     const bool pp = scale->ne[1] >= 128 && scale->ne[1] <= 4096;
     if (scale->ne[0] != 260 || (!pp && scale->ne[1] > 4) || !ggml_is_matrix(scale) ||
             scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) || !ggml_is_contiguous(scale->src[0]) ||
             i+3 >= graph->n_nodes || !ggml_can_fuse_subgraph(graph, i,
                 { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { i, i+2 })) {
-        return 0;
+        return false;
     }
     ggml_tensor * view = graph->nodes[i+1];
     ggml_tensor * silu = graph->nodes[i+2];
@@ -3237,8 +3253,18 @@ static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * 
             view->ne[1] != scale->ne[1] || !ggml_is_matrix(view) || view->nb[0] != sizeof(float) ||
             view->nb[1] != scale->nb[1] || silu->src[0] != view || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
             mm->op != GGML_OP_MUL_MAT || mm->src[1] != silu || mm->src[0]->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    return true;
+}
+
+static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, bool with_down = false) {
+    if (!ggml_cuda_can_hc_silu(graph, i)) {
         return 0;
     }
+    auto * scale = graph->nodes[i];
+    auto * silu  = graph->nodes[i+2];
+    const bool pp = scale->ne[1] >= 128;
     if (with_down) {
         // Keep the entire scaled projection for the injection view. The
         // down projection, SiLU and up projection must have no other users.
@@ -3293,7 +3319,70 @@ static int ggml_cuda_try_hc_silu(ggml_backend_cuda_context & ctx, ggml_cgraph * 
     return 2;
 }
 
-static bool ggml_cuda_try_shared_expert_add(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+// Keep only the residual, one RMS factor per stream and the packed projection
+// input. Both consumers of the normalized rows must belong to this chain.
+static bool ggml_cuda_try_compact_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    auto * post = graph->nodes[i+2];
+    auto * norm = graph->nodes[i+4];
+    const int64_t nt = post->ne[2];
+    if (nt < 128 || nt > 4096 || i+13 >= graph->n_nodes ||
+            !ggml_can_fuse_subgraph(graph, i+2, { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL,
+                GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY,
+                GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { i+2, i+8, i+13 })) {
+        return false;
+    }
+    const auto * flat = graph->nodes[i+5];
+    const auto * rows = graph->nodes[i+6];
+    auto * down = graph->nodes[i+7];
+    const auto * w = down->src[0];
+    auto * scale = graph->nodes[i+8];
+    auto * pre = graph->nodes[i+13];
+    if (flat->src[0] != norm || rows->src[0] != flat || down->src[1] != flat || pre->src[0] != rows ||
+            scale->src[0] != down || norm->src[1]->type != GGML_TYPE_F32 ||
+            w->type != GGML_TYPE_Q8_0 || w->ne[0] != 8192 || w->ne[1] != 260 ||
+            !ggml_cuda_is_aligned(post, 16) || !ggml_cuda_is_aligned(norm->src[1], 16) ||
+            !ggml_is_matrix(w) || !ggml_is_contiguous(w) || !ggml_is_contiguous(down) || down->type != GGML_TYPE_F32 ||
+            !w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
+            ggml_cuda_mm_has_scales(down) || ggml_prec_get_src(down, 1) != GGML_PREC_UNDEFINED ||
+            !ggml_cuda_should_use_mmq(w, ggml_cuda_info().devices[ctx.device].cc, nt, 0) ||
+            !ggml_cuda_can_hc_silu(graph, i+8) || !ggml_cuda_can_hc_up(ctx, graph, i+11)) {
+        return false;
+    }
+    // The full FP32 norm is dead. Put packed MMQ blocks at the start of
+    // its allocation and 4*nt factors at the end, without growing the cache.
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const auto x = uintptr_t(a->data);
+        const auto y = uintptr_t(b->data);
+        return x < y + ggml_nbytes(b) && y < x + ggml_nbytes(a);
+    };
+    const int output = i+4;
+    if (ggml_cuda_mul_mat_q_src1_nbytes(w, flat) + 4*nt*sizeof(float) > ggml_nbytes(norm) ||
+            !ggml_cuda_is_aligned(norm, 16) ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, i, 5, &output, 1, nullptr, true) ||
+            overlaps(post, norm) || overlaps(scale, pre) || overlaps(norm, w) || overlaps(post, w) ||
+            overlaps(down, w) || (down->data != scale->data && overlaps(down, scale))) {
+        return false;
+    }
+    // Residual and gamma are read again in the final kernel. The norm
+    // storage must also remain intact until the last factor has been read.
+    const auto * up = graph->nodes[i+11]->src[0];
+    if (overlaps(norm, up) || overlaps(post, up) || overlaps(down, up) || overlaps(scale, up)) {
+        return false;
+    }
+    for (const auto * dst : { down, scale, pre }) {
+        if (overlaps(dst, post) || overlaps(dst, norm) || overlaps(dst, norm->src[1])) {
+            return false;
+        }
+    }
+    void * mmq = norm->data;
+    ggml_cuda_op_hc_post_rms(ctx, post, norm, nullptr, mmq, true);
+    ggml_cuda_mul_mat_q(ctx, w, flat, nullptr, down, nullptr, nullptr, nullptr, mmq);
+    ggml_cuda_hc_up_mmq(ctx, graph->nodes[i+11], pre, scale, norm);
+    return true;
+}
+
+static bool ggml_cuda_try_shared_expert_add(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i,
+                                            bool project = false) {
     const auto * sig = graph->nodes[i];
     if (sig->ne[0] != 1 || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
             !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
@@ -3314,6 +3403,25 @@ static bool ggml_cuda_try_shared_expert_add(ggml_backend_cuda_context & ctx, ggm
         return false;
     }
     const int output = i+2;
+    if (project) {
+        if (shared != graph->nodes[i-1] || shared->ne[1] != 4 || ctx.curr_stream_no != 0 ||
+                !ctx.mmvq_cache.enabled || !ctx.stream_context().concurrent_events.empty() ||
+                ggml_cuda_mm_has_scales(shared) || ggml_prec_get_src(shared, 1) != GGML_PREC_UNDEFINED ||
+                !ggml_can_fuse_subgraph(graph, i-1, { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { output })) {
+            return false;
+        }
+        const auto * w = shared->src[0];
+        const auto * x = shared->src[1];
+        if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != 512 || w->ne[1] != 2048 || x->type != GGML_TYPE_F32 ||
+                !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
+                !w->buffer || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device) ||
+                !ggml_cuda_check_fusion_memory_ranges(graph, i-1, 4, &output, 1,
+                    add->data == routed->data ? routed : nullptr, true)) {
+            return false;
+        }
+        ggml_cuda_mmvq_shared_add(ctx, shared, gate, routed, add);
+        return true;
+    }
     const auto * alias = add->data == shared->data ? shared : add->data == routed->data ? routed : nullptr;
     if (!ggml_cuda_check_fusion_memory_ranges(graph, i, 3, &output, 1, alias, true)) {
         return false;
@@ -4309,6 +4417,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return skip;
         }
     }
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 2048 && node->ne[1] == 4 && i+3 < cgraph->n_nodes &&
+            cgraph->nodes[i+1]->op == GGML_OP_UNARY && ggml_cuda_try_shared_expert_add(*cuda_ctx, cgraph, i+1, true)) {
+        return 3;
+    }
     if (node->op == GGML_OP_UNARY && ggml_cuda_try_shared_expert_add(*cuda_ctx, cgraph, i)) {
         return 2;
     }
@@ -4979,8 +5091,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(mul) &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, outputs, 2,
                         mul->data == post->src[1]->data ? post->src[1] : nullptr, true)) {
-                ggml_cuda_hc_post_rms(*cuda_ctx, cgraph, i);
-                return 4;
+                return ggml_cuda_hc_post_rms(*cuda_ctx, cgraph, i);
             }
         }
 #endif

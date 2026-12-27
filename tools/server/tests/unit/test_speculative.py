@@ -184,12 +184,16 @@ def test_slot_ctx_not_exceeded():
     server.start()
     res = server.make_request("POST", "/completion", data={
         "prompt": "Hello " * 248,
+        "ignore_eos": True,
         "temperature": 0.0,
         "top_k": 1,
         "speculative.p_min": 0.0,
     })
     assert res.status_code == 200
     assert len(res.body["content"]) > 0
+    # The last accepted draft batch can fill the window. All of its tokens
+    # should reach the client even when several were verified together.
+    assert res.body["tokens_evaluated"] + res.body["tokens_predicted"] == server.n_ctx
 
 
 def test_with_ctx_shift():

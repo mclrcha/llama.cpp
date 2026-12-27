@@ -388,7 +388,54 @@ static void normalize_anthropic_billing_header(std::string & system_text) {
     }
 }
 
-json server_chat_convert_anthropic_to_oai(const json & body) {
+// Inspect only the tail of this request. A new user instruction, an intervening
+// call, a changed result or different thinking all break the streak. Tool IDs
+// change every turn, so only compare them within the same call/result pair.
+static bool anthropic_replayed_tool(const json & messages) {
+    constexpr size_t repeats = 3;
+    if (!messages.is_array() || messages.size() < 2 * repeats) {
+        return false;
+    }
+
+    const json * previous_blocks = nullptr;
+    const json * previous_result = nullptr;
+    for (size_t i = 0; i < repeats; ++i) {
+        const auto & assistant = messages.at(messages.size() - 2 * i - 2);
+        const auto & user      = messages.at(messages.size() - 2 * i - 1);
+        if (assistant.value("role", "") != "assistant" || user.value("role", "") != "user" ||
+                !assistant.contains("content") || !user.contains("content")) {
+            return false;
+        }
+        const auto & blocks  = assistant.at("content");
+        const auto & results = user.at("content");
+        if (!blocks.is_array() || blocks.size() != 2 || !results.is_array() || results.size() != 1) {
+            return false;
+        }
+        const auto & thought = blocks.at(0);
+        const auto & call    = blocks.at(1);
+        const auto & result  = results.at(0);
+        if (thought.value("type", "") != "thinking" || !thought.contains("thinking") ||
+                !thought.at("thinking").is_string() || thought.at("thinking") == "" ||
+                call.value("type", "") != "tool_use" || call.value("id", "").empty() ||
+                call.value("name", "").empty() || !call.contains("input") ||
+                result.value("type", "") != "tool_result" || !result.contains("content") ||
+                result.value("tool_use_id", "") != call.value("id", "")) {
+            return false;
+        }
+        if (previous_blocks && (thought.at("thinking") != previous_blocks->at(0).at("thinking") ||
+                call.at("name") != previous_blocks->at(1).at("name") ||
+                call.at("input") != previous_blocks->at(1).at("input") ||
+                result.at("content") != previous_result->at("content") ||
+                result.value("is_error", false) != previous_result->value("is_error", false))) {
+            return false;
+        }
+        previous_blocks = &blocks;
+        previous_result = &result;
+    }
+    return true;
+}
+
+json server_chat_convert_anthropic_to_oai(const json & body, bool guard_tool_loops) {
     json oai_body;
 
     // Convert system prompt
@@ -626,6 +673,8 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
             std::string type = json_value(tc, "type", std::string());
             if (type == "auto") {
                 oai_body["tool_choice"] = "auto";
+            } else if (type == "none") {
+                oai_body["tool_choice"] = "none";
             } else if (type == "tool") {
                 oai_body["tool_choice"] = {
                     {"type", "function"},
@@ -688,6 +737,25 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
     if (body.contains("extra_params") && body.at("extra_params").is_object()) {
         for (const auto & [key, value] : body.at("extra_params").items()) {
             oai_body[key] = value;
+        }
+    }
+
+    // Break an exact replay for one automatic turn only. Removing the tools
+    // also prevents the parser from emitting another tool_use while streaming.
+    if (guard_tool_loops && oai_body.contains("tools") && !oai_body.at("tools").empty() &&
+            (!oai_body.contains("tool_choice") || oai_body.at("tool_choice") == "auto") &&
+            !(body.contains("extra_params") && body.at("extra_params").contains("messages")) &&
+            anthropic_replayed_tool(messages)) {
+        auto & last = oai_body.at("messages").back();
+        if (last.at("role") == "tool" && last.at("content").is_string()) {
+            last["content"] = last.at("content").get<std::string>() +
+                "\n\n[llama-server] The last three tool calls repeated the same action without making progress. "
+                "No tools are available for this reply. Explain the blocker briefly in plain text and wait for "
+                "the user. Do not retry the action or claim it succeeded.";
+            oai_body.erase("tools");
+            oai_body["tool_choice"] = "none";
+            oai_body["reasoning_effort"] = "off";
+            SRV_WRN("%s\n", "repeated tool call and result, requesting a text-only reply");
         }
     }
 

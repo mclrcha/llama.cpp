@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -2422,7 +2423,7 @@ private:
         return true;
     }
 
-    bool process_token(completion_token_output & result, server_slot & slot) {
+    bool process_token(completion_token_output & result, server_slot & slot, bool last_in_batch = true) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -2472,8 +2473,9 @@ private:
             slot.has_next_token = true;
         }
 
-        // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        // A speculative batch has already inserted all but its final token
+        // into the prompt. Emit the accepted tokens before stopping for space.
+        if (last_in_batch && !params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -5588,7 +5590,7 @@ private:
 
                 slot.stats.n_gen += 1;
 
-                if (!process_token(result, slot)) {
+                if (!process_token(result, slot, i + 1 == ids.size())) {
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -5845,7 +5847,26 @@ struct server_res_generator : server_res_spipe {
         status = json_value(error_data, "code", 500);
         data = safe_json_to_str({{ "error", error_data }});
     }
+    void completion_error(server_task_result & result, task_response_type type) {
+        const auto * err = dynamic_cast<const server_task_result_error *>(&result);
+        if (type == TASK_RESPONSE_TYPE_ANTHROPIC && err && err->err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
+            const auto message = string_format("prompt is too long: %d tokens > %d maximum (one token reserved for generation)",
+                                               err->n_prompt_tokens, err->n_ctx - 1);
+            status = 400;
+            data = safe_json_to_str({
+                {"type", "error"},
+                {"error", {{"type", "invalid_request_error"}, {"message", message}}},
+            });
+            return;
+        }
+        error(result.to_json());
+    }
 };
+
+static json anthropic_chat_params(const json & body) {
+    const char * guard = std::getenv("LLAMA_ANTHROPIC_TOOL_LOOP_GUARD");
+    return server_chat_convert_anthropic_to_oai(body, guard && std::atoi(guard) != 0);
+}
 
 void server_context::set_state_callback(server_state_callback_t callback) {
     impl->callback_state = std::move(callback);
@@ -5968,7 +5989,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (all_results.is_terminated) {
             return res; // connection is closed
         } else if (all_results.error) {
-            res->error(all_results.error->to_json());
+            res->completion_error(*all_results.error, res_type);
             return res;
         } else {
             json arr = json::array();
@@ -6013,7 +6034,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
 
         if (first_result->is_error()) {
-            res->error(first_result->to_json());
+            res->completion_error(*first_result, res_type);
             return res;
         }
 
@@ -6948,7 +6969,7 @@ void server_routes::init_routes() {
     this->post_anthropic_messages = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+        json body = anthropic_chat_params(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
@@ -7881,7 +7902,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             } break;
         case TASK_RESPONSE_TYPE_ANTHROPIC:
             {
-                body = server_chat_convert_anthropic_to_oai(body);
+                body = anthropic_chat_params(body);
             } break;
         default:
             res->error(format_error_response("invalid res_type", ERROR_TYPE_INVALID_REQUEST));

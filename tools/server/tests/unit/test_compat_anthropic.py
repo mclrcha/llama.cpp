@@ -50,6 +50,21 @@ def tool_server():
 
 # Basic message tests
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_anthropic_oversized_input(stream):
+    server.start()
+    res = server.make_request("POST", "/v1/messages", data={
+        "model": "test",
+        "stream": stream,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": " Hello" * (server.n_ctx + 1)}],
+    })
+    assert res.status_code == 400
+    assert res.body["type"] == "error"
+    assert res.body["error"]["type"] == "invalid_request_error"
+    assert res.body["error"]["message"].startswith("prompt is too long")
+
+
 def test_anthropic_messages_basic():
     """Test basic Anthropic messages endpoint"""
     server.start()

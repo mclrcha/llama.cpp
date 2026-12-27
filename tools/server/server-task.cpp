@@ -804,11 +804,18 @@ json server_task_result_cmpl_final::to_json_oaicompat_asr() {
     return event;
 }
 
-json server_task_result_cmpl_final::to_json_anthropic() {
-    std::string stop_reason = "max_tokens";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
-        stop_reason = oaicompat_msg.tool_calls.empty() ? "end_turn" : "tool_use";
+static const char * anthropic_stop_reason(stop_type stop, bool has_tool_calls) {
+    if (stop == STOP_TYPE_LIMIT_CONTEXT) {
+        return "model_context_window_exceeded";
     }
+    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+        return has_tool_calls ? "tool_use" : "end_turn";
+    }
+    return "max_tokens";
+}
+
+json server_task_result_cmpl_final::to_json_anthropic() {
+    const char * stop_reason = anthropic_stop_reason(stop, !oaicompat_msg.tool_calls.empty());
 
     json content_blocks = json::array();
 
@@ -877,10 +884,7 @@ json server_task_result_cmpl_final::to_json_anthropic() {
 json server_task_result_cmpl_final::to_json_anthropic_stream() {
     json events = json::array();
 
-    std::string stop_reason = "max_tokens";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
-        stop_reason = oaicompat_msg.tool_calls.empty() ? "end_turn" : "tool_use";
-    }
+    const char * stop_reason = anthropic_stop_reason(stop, !oaicompat_msg.tool_calls.empty());
 
     bool has_thinking = !oaicompat_msg.reasoning_content.empty();
     bool has_text     = !oaicompat_msg.content.empty();

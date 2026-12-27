@@ -1955,7 +1955,11 @@ See [Anthropic Messages API documentation](https://docs.anthropic.com/en/api/mes
 
 `tools`: Array of tool definitions (requires `--jinja`)
 
-`tool_choice`: Tool selection mode (`{"type": "auto"}`, `{"type": "any"}`, or `{"type": "tool", "name": "..."}`)
+`tool_choice`: Tool selection mode (`{"type": "auto"}`, `{"type": "none"}`, `{"type": "any"}`, or `{"type": "tool", "name": "..."}`)
+
+An input that leaves no room for generation returns HTTP 400 with `invalid_request_error`. If generation fills the context window, the stop reason is `model_context_window_exceeded`. A separate output budget limit returns `max_tokens`. These rules also apply to streaming.
+
+Set `LLAMA_ANTHROPIC_TOOL_LOOP_GUARD=1` on the server to interrupt exact tool replays in automatic mode. The last three turns must each contain one identical nonempty thinking block, one call with the same name and arguments, and a matching result with the same content and error status. Any intervening text or parallel call breaks the sequence. For that reply only, the server appends a notice to the converted result, omits tools and requests a plain text explanation with reasoning disabled. Counting tokens uses the same conversion. This option is off by default because intentional polling can also repeat the same request and result.
 
 *Examples:*
 

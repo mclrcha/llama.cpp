@@ -1784,6 +1784,91 @@ static void test_speech_convert(testing & t) {
     t.assert_true ("instructions",      !rejected("instructions", "whisper"));
 }
 
+static void test_anthropic_tool_loop_guard(testing & t) {
+    json body = {
+        {"tools", json::array({{{"name", "Read"}, {"input_schema", {{"type", "object"}}}}})},
+        {"output_config", {{"effort", "xhigh"}}},
+        {"messages", json::array({{{"role", "user"}, {"content", "Check the file."}}})},
+    };
+    auto add_pair = [](json & request, const std::string & id) {
+        request["messages"].push_back({{"role", "assistant"}, {"content", json::array({
+            {{"type", "thinking"}, {"thinking", "Check."}, {"signature", id}},
+            {{"type", "tool_use"}, {"id", id}, {"name", "Read"}, {"input", {{"line", 157}}}},
+        })}});
+        request["messages"].push_back({{"role", "user"}, {"content", json::array({
+            {{"type", "tool_result"}, {"tool_use_id", id}, {"content", "Same line."}},
+        })}});
+    };
+    auto unchanged = [&](const char * name, const json & request) {
+        t.assert_equal(name, server_chat_convert_anthropic_to_oai(request).dump(),
+                       server_chat_convert_anthropic_to_oai(request, true).dump());
+    };
+    add_pair(body, "a");
+    add_pair(body, "b");
+    unchanged("two repeats", body);
+    add_pair(body, "c");
+    const json guarded = server_chat_convert_anthropic_to_oai(body, true);
+    t.assert_true("text only", !guarded.contains("tools") && guarded.at("tool_choice") == "none");
+    t.assert_true("no further thinking", guarded.at("reasoning_effort") == "off");
+    t.assert_true("notice follows the result", guarded.at("messages").back().at("content").get<std::string>().find(
+                      "Same line.\n\n[llama-server]") == 0);
+    const json normal = server_chat_convert_anthropic_to_oai(body);
+    t.assert_true("disabled by default", normal.contains("tools") && normal.at("reasoning_effort") == "xhigh" &&
+                  normal.at("messages").back().at("content") == "Same line.");
+
+    json variant = body;
+    for (const char * type : {"any", "tool", "none"}) {
+        variant["tool_choice"] = {{"type", type}, {"name", "Read"}};
+        unchanged("explicit tool choice", variant);
+    }
+    variant = body;
+    variant["messages"][3]["content"][1]["input"]["line"] = 156;
+    unchanged("different argument", variant);
+    variant = body;
+    variant["messages"][3]["content"][1]["name"] = "Search";
+    unchanged("different tool", variant);
+    variant = body;
+    variant["messages"][1]["content"][0]["thinking"] = "Waiting.";
+    unchanged("different thinking", variant);
+    variant = body;
+    variant["messages"][4]["content"][0]["tool_use_id"] = "other";
+    unchanged("unmatched result", variant);
+    variant = body;
+    variant["messages"][4]["content"][0]["content"] = "Changed.";
+    unchanged("progress", variant);
+    variant = body;
+    variant["messages"][4]["content"][0]["is_error"] = true;
+    unchanged("different status", variant);
+    variant = body;
+    variant["messages"][5]["content"].push_back({{"type", "tool_use"}, {"id", "d"}, {"name", "Read"}});
+    unchanged("parallel tool calls", variant);
+    variant = body;
+    variant["messages"][6]["content"].push_back({{"type", "text"}, {"text", "Try again."}});
+    unchanged("new instruction", variant);
+}
+
+static void test_anthropic_stop_reason(testing & t) {
+    auto check = [&](stop_type stop, bool with_tool, const char * expected) {
+        server_task_result_cmpl_final result{};
+        result.stop = stop;
+        result.oaicompat_msg.role = "assistant";
+        if (with_tool) {
+            result.oaicompat_msg.tool_calls = {{"Read", "{}", "call_1"}};
+        } else {
+            result.oaicompat_msg.content = "Test";
+        }
+        t.assert_true("buffered reason", result.to_json_anthropic().at("stop_reason") == expected);
+        const auto events = result.to_json_anthropic_stream();
+        const auto & delta = events.at(events.size() - 2).at("data").at("delta");
+        t.assert_true("streamed reason", delta.at("stop_reason") == expected);
+        t.assert_true("stream ends", events.back().at("event") == "message_stop");
+    };
+    check(STOP_TYPE_LIMIT_CONTEXT, false, "model_context_window_exceeded");
+    check(STOP_TYPE_LIMIT_TOKEN, false, "max_tokens");
+    check(STOP_TYPE_EOS, false, "end_turn");
+    check(STOP_TYPE_EOS, true, "tool_use");
+}
+
 static void test_anthropic_text_content(testing & t) {
     auto convert = [](const char * role, const json & content) {
         return server_chat_convert_anthropic_to_oai({
@@ -2060,6 +2145,8 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("anthropic_tool_loop_guard",       test_anthropic_tool_loop_guard);
+    t.test("anthropic_stop_reason",           test_anthropic_stop_reason);
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });

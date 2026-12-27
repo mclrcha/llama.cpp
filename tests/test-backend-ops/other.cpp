@@ -4775,6 +4775,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
     for (bool ties : {false, true}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {62528, 4, 1, 1}, 512, ties));
+        // Cover sparse attention in both decode and prefill, including partial tiles and fallback.
+        for (int64_t n : {1025, 2049, 4097, 8193, 16385, 24577, 32769, 40960, 40961, 65537, 75008, 81921}) {
+            for (int64_t rows : {4, 17}) {
+                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, rows, 1, 1}, 512, ties));
+            }
+        }
     }
 
     for (int i = 0; i < 20; ++i) {

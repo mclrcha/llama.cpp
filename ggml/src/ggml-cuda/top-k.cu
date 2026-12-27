@@ -228,6 +228,186 @@ static void top_k_tournament_cuda(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Qwen4 sparse attention needs the set of 512 winning pools. One block
+// owns a row, so the four radix digits share keys in registers, avoiding
+// scratch buffers and per-digit kernel launches.
+template<int threads, int items>
+static __global__ void __launch_bounds__(threads)
+top_k_local_rdna4(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
+#if defined(RDNA4)
+    constexpr int nw = threads/32;
+    static_assert(threads >= 256 && threads <= 1024 && threads % 32 == 0);
+    constexpr int shards = nw;
+    const int tid = threadIdx.x;
+    const int wave = tid/32;
+    const int lane = tid%32;
+    const int first = wave*(32*items) + lane;
+    const auto * row = src + size_t(blockIdx.x)*ncols;
+    auto * out = dst + size_t(blockIdx.x)*k;
+    uint32_t keys[items];
+#pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int col = first + i*32;
+        keys[i] = col < ncols ? top_k_float_to_ordered(row[col]) : 0;
+    }
+    // Replicate hot bins across LDS banks, with a one-word skew.
+    __shared__ int hist[shards][257];
+    __shared__ int totals[nw];
+    __shared__ int ties[nw];
+    __shared__ uint32_t next;
+    __shared__ int nth;
+    __shared__ bool done;
+    int rank = k;
+    uint32_t prefix = 0;
+    uint32_t mask = 0;
+#pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int j = tid; j < shards*256; j += threads) {
+            hist[j/256][j%256] = 0;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < items; ++i) {
+            if ((keys[i] & mask) == prefix && first + 32*i < ncols) {
+                atomicAdd(&hist[tid % shards][(keys[i] >> shift) & 255], 1);
+            }
+        }
+        __syncthreads();
+        int count = 0;
+        int greater = 0;
+        if (tid < 256) {
+#pragma unroll
+            for (int j = 0; j < shards; ++j) {
+                count += hist[j][tid];
+            }
+            // The butterfly accumulates only higher bins into the exclusive suffix.
+            int total = count;
+#pragma unroll
+            for (int bit = 1; bit < 32; bit *= 2) {
+                const int other = ggml_cuda_shfl_xor(total, bit);
+                greater += (lane & bit) ? 0 : other;
+                total += other;
+            }
+            if (lane == 0) {
+                totals[wave] = total;
+            }
+        }
+        __syncthreads();
+        if (tid < 256) {
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                greater += wave < w ? totals[w] : 0;
+            }
+            if (greater < rank && rank <= greater + count) {
+                nth = rank - greater;
+                done = rank == greater + count;
+                next = prefix | (uint32_t(tid) << shift);
+            }
+        }
+        __syncthreads();
+        rank = nth;
+        prefix = next;
+        mask |= 255u << shift;
+        // If the entire boundary bin wins, its lower bits cannot change
+        // membership. Treat all its keys as equal in the gather below.
+        if (done) {
+            break;
+        }
+    }
+
+    // A wave owns consecutive columns. Prefix sums in wave order and
+    // ballots in column order give ties to the lowest column indices.
+    // Two bit sets per 32 keys keep the gather loop small for long rows.
+    constexpr int groups = (items + 31)/32;
+    uint32_t gt_bits[groups] = {};
+    uint32_t eq_bits[groups] = {};
+#pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const auto key = keys[i] & mask;
+        gt_bits[i/32] |= uint32_t(key > prefix) << (i%32);
+        eq_bits[i/32] |= uint32_t(key == prefix && first + 32*i < ncols) << (i%32);
+    }
+    int ng = 0;
+    int nt = 0;
+#pragma unroll
+    for (int g = 0; g < groups; ++g) {
+        ng += __popc(gt_bits[g]);
+        nt += __popc(eq_bits[g]);
+    }
+    ng = warp_reduce_sum<32>(ng);
+    nt = warp_reduce_sum<32>(nt);
+    if (lane == 0) {
+        totals[wave] = ng;
+        ties[wave] = nt;
+    }
+    __syncthreads();
+    int pos = 0;
+    int tie = 0;
+#pragma unroll
+    for (int w = 0; w < nw-1; ++w) {
+        pos += w < wave ? totals[w] : 0;
+        tie += w < wave ? ties[w] : 0;
+    }
+    const uint32_t before = (1u << lane) - 1;
+#pragma unroll
+    for (int j = 0; j < groups; ++j) {
+        const int stop = min(32, items - 32*j);
+#pragma unroll 4
+        for (int i = 0; i < stop; ++i) {
+            const bool greater = (gt_bits[j] >> i) & 1;
+            const bool equal = (eq_bits[j] >> i) & 1;
+            const uint32_t gt = ggml_cuda_ballot(greater);
+            const uint32_t eq = ggml_cuda_ballot(equal);
+            const int g = pos + __popc(gt & before);
+            const int t = tie + __popc(eq & before);
+            if (greater || (equal && t < rank)) {
+                out[greater ? g : k - rank + t] = first + (32*j + i)*32;
+            }
+            pos += __popc(gt);
+            tie += __popc(eq);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(src, dst, ncols, k);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static void top_k_local_cuda(const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    // Small batches need more waves per row. In prefill many rows run
+    // together, so use smaller blocks for short rows.
+    const auto select = [&](auto kernel, int threads) {
+        ggml_cuda_kernel_launch_params params(dim3(nrows), dim3(threads), 0, stream);
+        ggml_cuda_kernel_launch(kernel, params, src, dst, ncols, k);
+    };
+    if (ncols <= 2048) {
+        select(top_k_local_rdna4<256, 8>, 256);
+    } else if (ncols <= 4096 && nrows > 8) {
+        select(top_k_local_rdna4<256, 16>, 256);
+    } else if (ncols <= 4096) {
+        select(top_k_local_rdna4<512, 8>, 512);
+    } else if (ncols <= 8192 && nrows > 8) {
+        select(top_k_local_rdna4<256, 32>, 256);
+    } else if (ncols <= 8192) {
+        select(top_k_local_rdna4<1024, 8>, 1024);
+    } else if (ncols <= 16384) {
+        select(top_k_local_rdna4<1024, 16>, 1024);
+    } else if (ncols <= 24576) {
+        select(top_k_local_rdna4<1024, 24>, 1024);
+    } else if (ncols <= 32768) {
+        select(top_k_local_rdna4<1024, 32>, 1024);
+    } else if (ncols <= 40960) {
+        select(top_k_local_rdna4<1024, 40>, 1024);
+    } else if (ncols <= 65536) {
+        select(top_k_local_rdna4<1024, 64>, 1024);
+    } else {
+        select(top_k_local_rdna4<1024, 80>, 1024);
+    }
+}
+#endif
+
 // one state per cache line, so the gather atomics of different rows do not compete
 struct alignas(128) top_k_radix_state {
     uint32_t prefix;
@@ -530,14 +710,19 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
 #if defined(GGML_USE_HIP)
-    // RDNA4: few long rows with a small k (logits top-k candidates, up to 8 rows for speculative verify and the DFlash2
-    // selector) use the tournament kernel.
+    // RDNA4: sparse attention pools use a local radix selection. For a few long rows of
+    // small top-k logits (speculative verify and DFlash2) use the tournament kernel.
     {
         static const bool tournament = []() {
             const char * env = getenv("GGML_HIP_TOPK_TOURNAMENT");
             return !env || std::atoi(env) != 0;
         }();
         const int cc = ggml_cuda_info().devices[device].cc;
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && k == 512 && ncols > 1024 && ncols <= 81920 &&
+                (nrows > 8 || ncols <= 40960)) {
+            top_k_local_cuda(src0_d, dst_d, ncols, nrows, k, stream);
+            return;
+        }
         if (tournament && GGML_CUDA_CC_IS_RDNA4(cc) && ncols > 1024 && k >= 1 && k <= 32 && nrows <= 8 && ncols <= (1 << 20)) {
             top_k_tournament_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
             return;

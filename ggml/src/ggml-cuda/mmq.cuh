@@ -367,6 +367,11 @@ static __global__ void mul_mat_q(
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
+#elif defined(__gfx1151__) && defined(AMD_WMMA_256B_AVAILABLE)
+    // WMMA256 stores the even or odd rows in a lane. The upper four
+    // accumulators are eight rows above the first four, as required by
+    // the interleaved gate/up loader and GLU write-back.
+    constexpr bool fusion_available = type == GGML_TYPE_Q5_K && (J == 16 || J == 32);
 #else
     constexpr bool fusion_available = false;
 #endif // TURING_MMA_AVAILABLE

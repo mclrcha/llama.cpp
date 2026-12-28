@@ -4,6 +4,9 @@
 #include "top-k-mask.cuh"
 #include "convert.cuh"
 
+#include <algorithm>
+#include <cstring>
+
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
@@ -214,10 +217,11 @@ static __global__ void top_k_rows_kernel(
 
 // one block per group of n_group rows: mark the rows in which each pick is live, then list the marked picks in pick order
 // the rows past ne1 that complete the last group have no picks and no extra cells
-template <typename T, int block_size>
+template <typename T, int block_size, int paired_group>
 static __global__ void top_k_rows_grouped_kernel(
-        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst, uint32_t * rows_of_all,
-        const int64_t n_res, const int64_t ne1, const int64_t n_grp1, const int64_t ne2, const int32_t n_kv, const int n_group,
+        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra,
+        T * dst, uint32_t * rows_of_all, int32_t * indices,
+        const int64_t n_res, const int64_t ne1, const int64_t n_grp1, const int64_t ne2, const int32_t n_kv, const int group_size,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
         const int64_t sd1, const int64_t sd2, const int64_t sd3,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
@@ -226,6 +230,7 @@ static __global__ void top_k_rows_grouped_kernel(
         const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
     ggml_cuda_pdl_lc();
 
+    const int n_group = paired_group ? paired_group : group_size;
     const int64_t ig = blockIdx.x;
     const int64_t g  = ig % n_grp1;
     const int64_t i2 = (ig / n_grp1) % ne2;
@@ -239,6 +244,9 @@ static __global__ void top_k_rows_grouped_kernel(
         if constexpr (std::is_same_v<T, int32_t>) {
             dst[g*sd1 + i2*sd2 + i3*sd3 + e] = c;
         } else {
+            if constexpr (paired_group != 0) {
+                indices[ig*n_res + e] = c;
+            }
             for (int j = 0; j < n_group; ++j) {
                 dst[(g*n_group + j)*sd1 + i2*sd2 + i3*sd3 + e] = ggml_cuda_cast<T>(c >= 0 && ((rows >> j) & 1) ? 0.0f : -INFINITY);
             }
@@ -315,8 +323,8 @@ static __global__ void top_k_rows_grouped_kernel(
     }
 }
 
-template <typename T>
-static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+template <typename T, int paired_group = 0>
+static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int32_t * indices = nullptr) {
     const ggml_tensor * top_k  = dst->src[0];
     const ggml_tensor * score  = dst->src[1];
     const ggml_tensor * blocks = dst->src[2];
@@ -341,12 +349,12 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
     const dim3 grid_dims(n_groups, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    ggml_cuda_kernel_launch(top_k_rows_grouped_kernel<T, CUDA_TOP_K_MASK_BLOCK_SIZE>, launch_params,
+    ggml_cuda_kernel_launch(top_k_rows_grouped_kernel<T, CUDA_TOP_K_MASK_BLOCK_SIZE, paired_group>, launch_params,
             (const int32_t *) top_k->data,
             score  ? (const float   *) score->data  : nullptr,
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
-            (T *) dst->data, rows_of.get(),
+            (T *) dst->data, rows_of.get(), indices,
             n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
             top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
@@ -416,3 +424,98 @@ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             GGML_ABORT("unsupported type");
     }
 }
+
+#ifdef GGML_USE_HIP
+static constexpr int qsa_picks = 512;
+static constexpr int qsa_block = 4;
+static constexpr int qsa_extra = 3;
+static constexpr int qsa_cells = qsa_picks * qsa_block;
+
+// A wave ranks one pick and emits all four cells in that block. Break ties
+// by the original pick index, including for masked and out-of-range picks.
+static __global__ void gfx1151_top_k_rows_pair(
+        const int32_t * top, const float * score, const int32_t * blocks, const int32_t * extra,
+        int32_t * rows, half * mask, int n_pick, int n_kv, int n_res) {
+    const int row = blockIdx.y;
+    const int k = blockIdx.x * blockDim.y + threadIdx.y;
+    const int lane = threadIdx.x;
+    const int32_t * picks = top + row * qsa_picks;
+
+    auto emit = [&](int e, int c) {
+        const int pos = row * n_res + e;
+        bool live = c >= 0 && c < n_kv;
+        rows[pos] = live ? c : -1;
+        mask[pos] = __float2half(live ? 0.0f : -INFINITY);
+    };
+    if (k >= qsa_picks) {
+        const int e = (k - qsa_picks) * 32 + lane;
+        if (qsa_cells + e < n_res) {
+            emit(qsa_cells + e, e < qsa_extra ? extra[row * qsa_extra + e] : -1);
+        }
+        return;
+    }
+    const int p = picks[k];
+    int rank = 0;
+#pragma unroll
+    for (int j = lane; j < qsa_picks; j += 32) {
+        const int other = picks[j];
+        rank += other < p || (other == p && j < k);
+    }
+    rank = warp_reduce_sum<32>(rank);
+    if (lane < qsa_block) {
+        const bool live = p >= 0 && p < n_pick && score[row * n_pick + p] > -INFINITY;
+        emit(rank * qsa_block + lane, live ? blocks[p * qsa_block + lane] : -1);
+    }
+}
+
+bool ggml_hip_top_k_rows_pair(ggml_backend_cuda_context & ctx, ggml_tensor * rows, ggml_tensor * mask) {
+    const char * id0 = ggml_internal_op_id(rows);
+    const char * id1 = ggml_internal_op_id(mask);
+    if (!id0 || !id1 || std::strcmp(id0, "ggml_internal_top_k_rows") || std::strcmp(id1, id0) ||
+            !ggml_is_contiguous(rows) || !ggml_is_contiguous(mask) || !ggml_is_matrix(rows) || !ggml_is_matrix(mask)) {
+        return false;
+    }
+    for (int j = 0; j < 4; ++j) {
+        if (!rows->src[j] || rows->src[j] != mask->src[j] || !ggml_is_matrix(rows->src[j])) {
+            return false;
+        }
+    }
+    const int n_kv = ggml_get_op_params_i32(rows, GGML_INTERNAL_OP_PARAMS);
+    const int group = ggml_get_op_params_i32(rows, GGML_INTERNAL_OP_PARAMS + 1);
+    const auto * top = rows->src[0];
+    const auto * score = rows->src[1];
+    const auto * blocks = rows->src[2];
+    const auto * extra = rows->src[3];
+    if (ggml_get_op_params_i32(mask, GGML_INTERNAL_OP_PARAMS) != n_kv ||
+            ggml_get_op_params_i32(mask, GGML_INTERNAL_OP_PARAMS + 1) != group ||
+            (group != 1 && group != 8) || rows->ne[0] != mask->ne[0] || rows->ne[1]*group != mask->ne[1] ||
+            rows->ne[1] != (top->ne[1] + group - 1)/group ||
+            top->type != GGML_TYPE_I32 || score->type != GGML_TYPE_F32 || blocks->type != GGML_TYPE_I32 ||
+            extra->type != GGML_TYPE_I32 || score->ne[0] != blocks->ne[1] || score->ne[1] != top->ne[1] ||
+            extra->ne[1] != top->ne[1] || top->ne[0] != qsa_picks || blocks->ne[0] != qsa_block ||
+            extra->ne[0] != qsa_extra || score->ne[0] <= 0 || top->ne[1] <= 0 || n_kv <= 0) {
+        return false;
+    }
+    auto * indices = (int32_t *) rows->data;
+    if (group == 8) {
+        const int64_t max_picks = std::min<int64_t>(score->ne[0], group * qsa_picks);
+        if (rows->ne[0] < max_picks * qsa_block + group * qsa_extra) {
+            return false;
+        }
+        top_k_rows_grouped_cuda<half, 8>(ctx, mask, indices);
+        return true;
+    }
+    if (rows->ne[0] < qsa_cells + qsa_extra || rows->ne[0] > 2304 || top->ne[1] > 8 ||
+            score->ne[0] > INT_MAX/8 || !ggml_is_contiguous(top) ||
+            !ggml_is_contiguous(score) || !ggml_is_contiguous(blocks) || !ggml_is_contiguous(extra)) {
+        return false;
+    }
+    constexpr int waves = 4;
+    const int n_waves = qsa_picks + (rows->ne[0] - qsa_cells + 31) / 32;
+    const dim3 grid((n_waves + waves - 1) / waves, top->ne[1]);
+    gfx1151_top_k_rows_pair<<<grid, dim3(32, waves), 0, ctx.stream()>>>(
+            (const int32_t *) top->data, (const float *) score->data, (const int32_t *) blocks->data,
+            (const int32_t *) extra->data, indices, (half *) mask->data, score->ne[0], n_kv, rows->ne[0]);
+    return true;
+}
+#endif

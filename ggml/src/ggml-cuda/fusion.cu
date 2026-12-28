@@ -3,6 +3,7 @@
 #ifdef GGML_USE_HIP
 #include "gfx1151-prefill.cuh"
 #include "gfx1151-qwen4.cuh"
+#include "top-k-mask.cuh"
 #endif
 
 #include "fusion.cuh"
@@ -275,7 +276,16 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
+#ifdef GGML_USE_HIP
+    // The gfx1151 WMMA write-back supports the Qwen4 Q5_K gate/up layout.
+    if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_GFX1151 && up->op == GGML_OP_MUL_MAT_ID &&
+            x_up->type == GGML_TYPE_Q5_K && x_up->ne[0] == 2048 && x_up->ne[1] == 512 && x_up->ne[2] == 256 &&
+            y->type == GGML_TYPE_F32 && y->ne[1] == 1 &&
+            up->src[2]->ne[0] == 8 && glu->type == GGML_TYPE_F32 && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+            ggml_hip_qwen4_enabled()) {
+        return true;
+    }
+#endif
     return turing_mma_available(ggml_cuda_info().devices[device].cc);
 }
 
@@ -300,6 +310,14 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
+#ifdef GGML_USE_HIP
+    // At most 32 columns per expert on average. Restrict execution to the
+    // two WMMA widths with a fused write-back, keeping allocation batch independent.
+    if (cc == GGML_CUDA_CC_GFX1151 && (y->ne[2] < 256 || y->ne[2] > 1024)) {
+        return false;
+    }
+#endif
+
     // For MUL_MAT_ID: the MMVQ/MMQ choice of ggml_cuda_mul_mat_id, with the nominal tiles of all experts (the per-expert token counts are only known on the GPU).
     const bool    is_id     = up->op == GGML_OP_MUL_MAT_ID;
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
@@ -313,6 +331,13 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
         return false;
     }
 
+#ifdef GGML_USE_HIP
+    if (cc == GGML_CUDA_CC_GFX1151) {
+        // Match the tile selection in ggml_cuda_mul_mat_q for routed experts.
+        const int64_t cols_per_expert = (ncols * up->src[2]->ne[0] + nchannels - 1) / nchannels;
+        return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], cols_per_expert, nchannels, device);
+    }
+#endif
     // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
 }
@@ -2269,6 +2294,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
 #ifdef GGML_USE_HIP
+    if (node->op == GGML_OP_CUSTOM && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_CUSTOM &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_GFX1151 && ggml_hip_qwen4_enabled()) {
+        auto * next = cgraph->nodes[i + 1];
+        auto * rows = node->type == GGML_TYPE_I32 ? node : next;
+        auto * mask = rows == node ? next : node;
+        const int outputs[] = {i, i + 1};
+        const ggml_op ops[] = {GGML_OP_CUSTOM, GGML_OP_CUSTOM};
+        if (rows->type == GGML_TYPE_I32 && mask->type == GGML_TYPE_F16 &&
+                ggml_can_fuse_subgraph(cgraph, i, 2, ops, outputs, 2) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs, 2, nullptr, true) &&
+                !ggml_cuda_tensors_overlap(rows, mask) && ggml_hip_top_k_rows_pair(*cuda_ctx, rows, mask)) {
+            return 1;
+        }
+    }
+
     // The feature streams stay in their original order. Fuse only the gated
     // four-stream mean with its Q8 projection and the intervening reshapes.
     if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[0] == 256 &&

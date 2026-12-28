@@ -151,13 +151,43 @@ static __global__ void top_k_radix_select(
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
+#if defined(__gfx1151__)
+    constexpr int width = 32;
+    static_assert(BLOCK_SIZE == NBINS && NBINS % width == 0);
+    const int bin_idx = NBINS - 1 - tid;
+    __shared__ int histogram[NBINS / width];
+#else
+    const int bin_idx = tid;
     __shared__ int histogram[NBINS];
+#endif
 
     int count = 0;
     for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
-        count += block_histograms[offset + tid];
+        count += block_histograms[offset + bin_idx];
     }
+#if defined(__gfx1151__)
+    // Find the rank in parallel. Each wave scans 32 bins from high to low.
+    // Read the original rank before any lane can update the row state.
+    const int wave = tid / width;
+    const int lane = tid % width;
+    const int rank = states[row].rank;
+    const int local = warp_prefix_inclusive_sum<int, width>(count);
+    if (lane == width - 1) {
+        histogram[wave] = local;
+    }
+    __syncthreads();
+    int before = local - count;
+#pragma unroll
+    for (int w = 0; w < NBINS / width; ++w) {
+        before += w < wave ? histogram[w] : 0;
+    }
+    if (before < rank && rank <= before + count) {
+        states[row].prefix |= (uint32_t) bin_idx << shift;
+        states[row].prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        states[row].rank = rank - before;
+    }
+#else
     histogram[tid] = count;
     __syncthreads();
 
@@ -171,6 +201,7 @@ static __global__ void top_k_radix_select(
         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
         states[row] = state;
     }
+#endif
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>

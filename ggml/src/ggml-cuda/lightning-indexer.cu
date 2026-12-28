@@ -3,6 +3,9 @@
 #include "common-reduce.cuh"
 #include "common-math.cuh"
 #include "lightning-indexer.cuh"
+#ifdef GGML_USE_HIP
+#include "gfx1151-qwen4.cuh"
+#endif
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
@@ -190,7 +193,8 @@ static __global__ void lightning_indexer_kernel_mma(
 // thanks to that one warp operating on float4 processes whole indexer K/Q vectors
 // 32 * 4 = 128 (N_EMBD)
 
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K,
+          int N_HEAD_INNER = N_HEAD / 4>
 static __global__ void lightning_indexer_kernel_vec(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -253,7 +257,7 @@ static __global__ void lightning_indexer_kernel_vec(
     float score_k[K_VECS_PER_WARP] = { 0.0f };
 
     // load weights and Q only for N_HEAD_INNER heads at once to reduce shared memory usage
-    constexpr int N_HEAD_INNER = N_HEAD / 4;
+    static_assert(N_HEAD % N_HEAD_INNER == 0 && N_HEAD_INNER <= THREADS_PER_BLOCK);
 
     for (int i_head_0 = 0; i_head_0 < N_HEAD; i_head_0 += N_HEAD_INNER) {
         // phase 2 - load weights and Q to shared memory
@@ -337,7 +341,8 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K,
+          int TOKENS_PER_BLOCK = LIGHTNING_INDEXER_TILE_TOKENS, int Q_PAD = 0, int UNROLL = 8>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -351,7 +356,6 @@ static __global__ void lightning_indexer_kernel_tile(
 
     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
     constexpr int N_EMBD_H2         = N_EMBD / 2;
@@ -368,7 +372,7 @@ static __global__ void lightning_indexer_kernel_tile(
 
     // the row padding keeps the keys of consecutive threads in distinct banks
     __shared__ half2 k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
-    __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
+    __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2 + Q_PAD];
     __shared__ float w_shared[N_HEAD][TOKENS_PER_BLOCK];
 
     // phase 1 - stage the key tile four elements at a time, rows past n_kv are zero
@@ -444,7 +448,7 @@ static __global__ void lightning_indexer_kernel_tile(
 
         // phase 4 - float products of the widened keys for the heads of this pass
 
-#pragma unroll 8
+#pragma unroll UNROLL
         for (int c = 0; c < N_EMBD_H2; ++c) {
             float2 k_val[KEYS_PER_THREAD];
 #pragma unroll
@@ -671,6 +675,22 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
+#ifdef GGML_USE_HIP
+        if (cc == GGML_CUDA_CC_GFX1151 && k->type == GGML_TYPE_F32 && n_batch >= 256 && ggml_hip_qwen4_enabled()) {
+            // Share each key between 16 queries on gfx1151. Each wave owns
+            // three scores per lane. Keep the four heads and dot order intact.
+            constexpr int warps = 16;
+            constexpr int keys = 96;
+            constexpr int tokens = 16;
+            const dim3 block(32, warps);
+            const dim3 grid((n_kv + keys - 1) / keys, (n_batch + tokens - 1) / tokens, n_stream);
+            lightning_indexer_kernel_tile<warps, keys, 128, 4, GGML_TYPE_F32, tokens, 1, 4><<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                    nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3,
+                    nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            return;
+        }
+#endif
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
@@ -691,6 +711,20 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
         GGML_ABORT("fatal error");
     } else if (n_embd == 128 && n_head == 4) {
+#ifdef GGML_USE_HIP
+        if (cc == GGML_CUDA_CC_GFX1151 && k->type == GGML_TYPE_F32 && n_batch <= 4 && n_kv >= 4096 && ggml_hip_qwen4_enabled()) {
+            // Load the four heads together to avoid three pairs of barriers per block.
+            constexpr int warps = 8;
+            constexpr int keys = 32;
+            const dim3 block(32, warps);
+            const dim3 grid((n_kv + keys - 1) / keys, n_batch, n_stream);
+            lightning_indexer_kernel_vec<warps, keys, 128, 4, GGML_TYPE_F32, 4><<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                    nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3,
+                    nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            return;
+        }
+#endif
         if (cc == GGML_CUDA_CC_GFX1151 && k->type == GGML_TYPE_F32 && n_batch <= 4 && n_kv <= 1088) {
             // Give more workgroups to the 40 CUs when only a few query tokens are ready.
             constexpr int warps = 4;

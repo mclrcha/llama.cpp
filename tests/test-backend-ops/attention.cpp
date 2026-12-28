@@ -1161,6 +1161,31 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// Compare both outputs of the sparse attention graph, including the masked
+// cells and the unused rows of the last group.
+struct test_top_k_rows_pair : public test_top_k_rows {
+    ggml_tensor * rows = nullptr;
+    ggml_tensor * mask = nullptr;
+
+    test_top_k_rows_pair(int64_t nb, int64_t n_group)
+        : test_top_k_rows(GGML_TYPE_I32, 8192, 4, 2048, 512, 3, true, nb, 1, n_group == 1 ? 253 : 232, false, n_group) {}
+
+    std::string op_desc(ggml_tensor *) override { return "TOP_K_ROWS_PAIR"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { rows, mask }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        rows = test_top_k_rows::build_graph(ctx);
+        mask = ggml_custom_4d(ctx, GGML_TYPE_F16, rows->ne[0], rows->ne[1]*n_group, 1, 1, rows->src, 4,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+        memcpy(mask->op_params, rows->op_params, sizeof(rows->op_params));
+        ggml_set_name(mask, "mask");
+        // Put both ops next to each other in the graph. Compare the original tensors before conversion.
+        ggml_tensor * as_float = ggml_cast(ctx, rows, GGML_TYPE_F32);
+        return ggml_concat(ctx, mask, ggml_cast(ctx, as_float, GGML_TYPE_F16), 1);
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -1294,6 +1319,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
+
+    test_cases.emplace_back(new test_top_k_rows_pair(4, 1));
+    test_cases.emplace_back(new test_top_k_rows_pair(21, 8));
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_top_k_rows(type));
@@ -2190,6 +2218,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
     }
+
+    // Qwen4 indexer with partial tiles on both axes and a broadcast mask.
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 1040, 257, 2, 1, GGML_TYPE_F32, 16));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 4, 1, 1, GGML_TYPE_F32));
 
     // Aligned strided views use the fast kernels; unaligned views use the fallback.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 1, 2, 1, GGML_TYPE_F32, 16));

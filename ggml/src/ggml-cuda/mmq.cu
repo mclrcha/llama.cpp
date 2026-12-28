@@ -582,6 +582,12 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const bool      fallback  = false;
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
     const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1);
+#ifdef GGML_USE_HIP
+    // Keep in sync with the gfx1151 fusion_available specializations in mmq.cuh.
+    if (cc == GGML_CUDA_CC_GFX1151 && J_best != 16 && J_best != 32) {
+        return false;
+    }
+#endif
     if (J_best == 0) {
         return false;
     }

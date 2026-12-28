@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Adapted from the Gufo Qwen3.8 Flash-Next routed F16 GEMM, revision 18376314694e.
 // Copyright (c) 2026 gufo contributors. Distributed under the MIT license.
-#include "common.cuh"
+#include "common-reduce.cuh"
 #include <cstdlib>
 #include <cstring>
 #include "convert.cuh"
@@ -616,14 +616,14 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
         }
         const int experts = w->ne[2], used = ids->ne[0], channels = x->ne[1];
         const int n = used * T;
-        n_tiles     = (n + expert_tile - 1) / expert_tile + experts;
+        n_tiles     = ggml_cuda_mm_ids_n_tiles(experts, n, expert_tile);
         input_rows.alloc(n);
         output_rows.alloc(n);
         tiles.alloc(n_tiles);
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, input_rows.get(), output_rows.get(), tiles.get(),
                                        experts, T, used, channels, expert_tile, ids->nb[1] / sizeof(int32_t), channels,
                                        false, static_cast<float *>(dst->data), M, dst->nb[1] / sizeof(float),
-                                       dst->nb[2] / sizeof(float), stream, dst2 ? static_cast<float *>(dst2->data) : nullptr);
+                                       dst->nb[2] / sizeof(float), dst->type, stream, dst2 ? static_cast<float *>(dst2->data) : nullptr);
     } else {
         if (w->ne[2] != 1 || ggml_nrows(dst) != T) {
             return false;

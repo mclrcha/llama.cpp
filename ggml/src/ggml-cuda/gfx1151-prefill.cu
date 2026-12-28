@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Adapted from the Gufo Qwen3.8 Flash-Next routed F16 GEMM, revision 18376314694e.
 // Copyright (c) 2026 gufo contributors. Distributed under the MIT license.
+// Qwen4 HC and SwiGLU paths adapted from the Strix Flash-Next fork (50178c25,
+// 9b7c92fa, 637f57bf), based on Nathanw1014/llama.cpp's lane-split projections.
 #include "common-reduce.cuh"
 #include <cstdlib>
 #include <cstring>
 #include "convert.cuh"
 #include "gfx1151-prefill.cuh"
 #include "mmid.cuh"
+#include "gfx1151-qwen4.cuh"
+#include "unary.cuh"
 #if defined(GGML_USE_HIP) && (!defined(__HIP_DEVICE_COMPILE__) || defined(__gfx1151__))
 namespace {
 enum class WeightType { kQ4_K, kQ5_1, kQ8_0 };
@@ -63,7 +67,7 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
     hi                     = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
-template <WeightType kType, int BM, int BN, int BK>
+template <WeightType kType, int BM, int BN, int BK, bool Mix = false, bool VecOut = false>
 __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(const void * __restrict__ w,
                                                            const __half * __restrict__ x,
                                                            const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
@@ -72,7 +76,8 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(const void * __restri
                                                            const std::int32_t * __restrict__ rows_out,
                                                            float * __restrict__ out,
                                                            std::size_t m,
-                                                           std::size_t k) {
+                                                           std::size_t k,
+                                                           const float * residual = nullptr) {
     static_assert(BM == 128 || BM == 256, "eight waves, 16-row tiles");
     static_assert(BN % 16 == 0 && BN / 16 <= 8);
     static_assert(BK == 2, "one stage is one 32-byte Q4_K nibble group");
@@ -125,7 +130,8 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(const void * __restri
     const int lane_id  = tid & 31;
     const int sub_lane = lane_id & 15;
     const int half_id  = lane_id >> 4;
-    const int r_block  = static_cast<int>(blockIdx.x) * BM;
+    const int row_tile = VecOut ? int(blockIdx.x + blockIdx.z * gridDim.x) : int(blockIdx.x);
+    const int r_block  = row_tile * BM;
 
     // Thread tid fetches 16-byte chunk tid % 2 of row tid / 2 + 128u.
     const int            f_c = tid & 1;
@@ -134,7 +140,8 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(const void * __restri
     uint4                f_header[kWaveRowTiles];
 #    pragma unroll
     for (int u = 0; u < kWaveRowTiles; ++u) {
-        const int r = r_block + (tid >> 1) + (u * 128);
+        // The HC epilogue needs the same 32 features from each of four streams.
+        const int r = Mix ? int(blockIdx.x) * 32 + tid / 64 * 2048 + (tid / 2) % 32 : r_block + (tid >> 1) + (u * 128);
         f_live[u]   = r < m_i;
         f_ptr[u]    = w_expert + static_cast<std::size_t>(f_live[u] ? r : (m_i - 1)) * row_bytes;
         f_header[u] = make_uint4(0u, 0u, 0u, 0u);
@@ -417,6 +424,74 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(const void * __restri
         run_stage(kb0);
     }
 
+    if constexpr (Mix) {
+        static_assert(kQ8 && BM == 128);
+        // Each pair of waves owns the same 32 features of one HC stream.
+        // Leave the weights in their native stream-major order.
+        float *   scratch = reinterpret_cast<float *>(lds);
+        const int stream  = wave_id / 2;
+        const int feature = 16 * (wave_id % 2);
+#    pragma unroll
+        for (int j = 0; j < kTokTiles; ++j) {
+            if (j * 16 >= bucket_rows) {
+                continue;
+            }
+#    pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                scratch[stream * 512 + sub_lane * 32 + feature + 2 * l + half_id] = acc[0][j][l];
+            }
+            __syncthreads();
+            const int t = j * 16 + tid / 16;
+            if (t < bucket_rows) {
+                const int col = blockIdx.x * 32 + (tid % 16) * 2;
+                float2    sum = make_float2(0, 0);
+#    pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int    idx  = ((bucket_begin + t) * 4 + c) * 2048 + col;
+                    const float2 val  = *reinterpret_cast<const float2 *>(residual + idx);
+                    const float2 gate = *reinterpret_cast<const float2 *>(scratch + 512 * c + tid * 2);
+                    sum.x += val.x * (1.0f / (1.0f + expf(-gate.x)));
+                    sum.y += val.y * (1.0f / (1.0f + expf(-gate.y)));
+                }
+                *reinterpret_cast<float2 *>(out + (bucket_begin + t) * 2048 + col) =
+                    make_float2(sum.x * 0.25f, sum.y * 0.25f);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    if constexpr (VecOut) {
+        // WMMA distributes even and odd rows of a token across the two
+        // halves of the wave. Exchange two values per group of four so
+        // each lane can store its four adjacent features in one write.
+        static_assert(BM == 128 && kQ8 && !Mix);
+        const int row = r_block + wave_id * 16 + half_id * 4;
+#    pragma unroll
+        for (int j = 0; j < kTokTiles; ++j) {
+            if (j >= live_tok_tiles) {
+                continue;
+            }
+            const int t   = j * 16 + sub_lane;
+            const int dst = bucket_begin + t;
+            const v8f a   = acc[0][j];
+#    pragma unroll
+            for (int e = 0; e < 8; e += 4) {
+                const float p0 =
+                    __builtin_bit_cast(float, SwapHalves(__builtin_bit_cast(std::uint32_t, half_id ? a[e] : a[e + 2])));
+                const float p1 = __builtin_bit_cast(
+                    float, SwapHalves(__builtin_bit_cast(std::uint32_t, half_id ? a[e + 1] : a[e + 3])));
+                const float4 v =
+                    half_id ? make_float4(p0, a[e + 2], p1, a[e + 3]) : make_float4(a[e], p0, a[e + 1], p1);
+                const int r = row + 2 * e;
+                if (t < bucket_rows && r < m_i) {
+                    *reinterpret_cast<float4 *>(out + static_cast<std::size_t>(dst) * m + r) = v;
+                }
+            }
+        }
+        return;
+    }
+
     // Transpose each 16x16 tile through LDS, then scatter the 16 rows of each
     // token to its output row.
     float * tile_scratch = reinterpret_cast<float *>(lds) + (wave_id * 256);
@@ -445,6 +520,146 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(const void * __restri
                 }
             }
             __builtin_amdgcn_wave_barrier();
+        }
+    }
+}
+
+// Each half-wave streams one of the two projections for the same 16 rows.
+// Both projections accumulate in FP32, as in the unfused F32 SwiGLU graph.
+template <int BN>
+__launch_bounds__(256) __global__ void Gfx1151GateUp(const block_q4_K * __restrict__ gate,
+                                                     const block_q4_K * __restrict__ up,
+                                                     const __half * __restrict__ x,
+                                                     const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
+                                                     const int32_t * __restrict__ rows_in,
+                                                     const int32_t * __restrict__ rows_out,
+                                                     float * __restrict__ out) {
+    constexpr int M = 512, K = 2048;
+    constexpr int nt      = BN / 16;
+    constexpr int stride  = BN + 1;
+    constexpr int fetches = (BN + 31) / 32;
+    const auto    tile    = tiles[blockIdx.y];
+    const int     n       = tile.col_high - tile.col_low;
+    // Separate launches keep the compact kernel's register allocation independent.
+    // The two ranges must partition every nonempty expert tile exactly once.
+    static_assert(BN == 16 || BN == 64);
+    if (n <= 0 || (BN == 16 ? n > 16 : n <= 16)) {
+        return;
+    }
+    const int    tid = threadIdx.x, wave = tid / 32, lane = tid % 16, half = (tid >> 4) & 1;
+    const int    base = blockIdx.x * 128 + wave * 16;
+    const auto * a = reinterpret_cast<const uint4 *>((half ? up : gate) + (tile.expert * M + base + lane) * (K / 256));
+    __shared__ uint4 activations[2][8 * stride];
+    const int        part = tid % 8;
+    const __half *   src[fetches];
+    uint4            b[fetches];
+#    pragma unroll
+    for (int i = 0; i < fetches; ++i) {
+        const int t = tid / 8 + i * 32;
+        const int r = t < n ? rows_in[tile.col_low + t] : -1;
+        src[i]      = r >= 0 ? x + r * K + part * 8 : nullptr;
+    }
+    uint4 h, codes[2];
+    auto  fetch = [&](int st) {
+        const int off = st / 4 * 9;
+        if ((st & 3) == 0) {
+            h = a[off];
+        }
+        codes[0] = a[off + 1 + 2 * (st & 3)];
+        codes[1] = a[off + 2 + 2 * (st & 3)];
+#    pragma unroll
+        for (int i = 0; i < fetches; ++i) {
+            b[i] = src[i] ? *reinterpret_cast<const uint4 *>(src[i] + st * 64) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    auto store = [&](int st) {
+#    pragma unroll
+        for (int i = 0; i < fetches; ++i) {
+            const int t = tid / 8 + i * 32;
+            if (t < BN)
+                activations[st & 1][part * stride + t] = b[i];
+        }
+    };
+    v8f g[nt] = {}, u[nt] = {};
+    fetch(0);
+    store(0);
+    __syncthreads();
+#    pragma unroll 2
+    for (int st = 0; st < K / 64; ++st) {
+        const uint4 head   = h;
+        const uint4 cur[2] = { codes[0], codes[1] };
+        const bool  more   = st + 1 < K / 64;
+        if (more) {
+            fetch(st + 1);
+        }
+        const auto dm = __builtin_bit_cast(__half2, head.x);
+#    pragma unroll
+        for (int kb = 0; kb < 2; ++kb) {
+            const unsigned shift = 8 * ((st & 1) * 2 + kb);
+            const unsigned x0 = head.y >> shift, x1 = head.z >> shift, x2 = head.w >> shift;
+            const unsigned sc    = st & 2 ? (x2 & 15) | ((x0 & 192) >> 2) : x0 & 63;
+            const unsigned mn    = st & 2 ? ((x2 >> 4) & 15) | ((x1 & 192) >> 2) : x1 & 63;
+            const auto     aff   = __floats2half2_rn(__low2float(dm) * float(sc), -(__high2float(dm) * float(mn)));
+            const auto     magic = __floats2half2_rn(-1024.f, -1024.f);
+#    pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                unsigned words[4];
+                __builtin_memcpy(words, &cur[q], sizeof(words));
+                __half2 ag[8], au[8];
+#    pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned nib = (words[i] >> (kb * 4)) & 0x0F0F0F0FU;
+                    __half2        v[2];
+                    CodesToHalves(nib, magic, __low2half2(aff), __high2half2(aff), v[0], v[1]);
+#    pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        auto peer     = __builtin_bit_cast(__half2, SwapHalves(__builtin_bit_cast(unsigned, v[j])));
+                        ag[2 * i + j] = half ? peer : v[j];
+                        au[2 * i + j] = half ? v[j] : peer;
+                    }
+                }
+                v16h gate_frag, up_frag;
+                __builtin_memcpy(&gate_frag, ag, 32);
+                __builtin_memcpy(&up_frag, au, 32);
+#    pragma unroll
+                for (int j = 0; j < nt; ++j) {
+                    if (16 * j >= n) {
+                        continue;
+                    }
+                    const uint4 * ap     = activations[st & 1] + (kb * 4 + q * 2) * stride + 16 * j + lane;
+                    const uint4   col[2] = { ap[0], ap[stride] };
+                    v16h          bf;
+                    __builtin_memcpy(&bf, col, 32);
+                    g[j] = Wmma(gate_frag, bf, g[j]);
+                    u[j] = Wmma(up_frag, bf, u[j]);
+                }
+            }
+        }
+        if (more) {
+            store(st + 1);
+        }
+        __syncthreads();
+    }
+#    pragma unroll
+    for (int j = 0; j < nt; ++j) {
+        if (16 * j >= n) {
+            continue;
+        }
+        const int t   = 16 * j + lane;
+        const int dst = t < n ? rows_out[tile.col_low + t] : -1;
+#    pragma unroll
+        for (int e = 0; e < 8; e += 4) {
+            float v[4];
+#    pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                v[l] = ggml_cuda_op_silu_single(g[j][e + l]) * u[j][e + l];
+            }
+            const float  p0   = __builtin_bit_cast(float, SwapHalves(__builtin_bit_cast(unsigned, half ? v[0] : v[2])));
+            const float  p1   = __builtin_bit_cast(float, SwapHalves(__builtin_bit_cast(unsigned, half ? v[1] : v[3])));
+            const float4 data = half ? make_float4(p0, v[2], p1, v[3]) : make_float4(v[0], p0, v[1], p1);
+            if (dst >= 0) {
+                *reinterpret_cast<float4 *>(out + dst * M + base + 2 * e + 4 * half) = data;
+            }
         }
     }
 }
@@ -533,6 +748,78 @@ static __global__ void gfx1151_hc_inject_f32(const float * __restrict__ weights,
     dst[index] = sum;
 }
 
+// A 32 x 64 tile of the Qwen MoE router. Match the FP32 reduction order of the
+// gfx1151 rocBLAS MT32 kernel, which staggers each group of 32 rows by 64 elements.
+static __global__ void gfx1151_router_f32(const float * __restrict__ weights, const float * __restrict__ x,
+                                         float * __restrict__ dst, int tokens) {
+    constexpr int k = 2048, rows = 256;
+    constexpr int tile_k = 32, tile_rows = 32, tile_tokens = 64;
+    constexpr int rows_per_thread = 4, tokens_per_thread = 4;
+    constexpr int row_lanes = tile_rows / rows_per_thread;
+    constexpr int token_lanes = tile_tokens / tokens_per_thread;
+    constexpr int threads = row_lanes * token_lanes;
+    __shared__ float weight_tile[tile_k][tile_rows + 1];
+    __shared__ float input_tile[tile_k][tile_tokens + 1];
+    const int first_row = blockIdx.x * tile_rows;
+    const int first_token = blockIdx.y * tile_tokens;
+    const int stagger = blockIdx.x * 64;
+    const int row_lane = threadIdx.x % row_lanes;
+    const int token_lane = threadIdx.x / row_lanes;
+    float sum[tokens_per_thread][rows_per_thread] = {};
+    for (int step = 0; step < k; step += tile_k) {
+        const int offset = (stagger + step) % k;
+#pragma unroll
+        for (int index = threadIdx.x; index < tile_rows * tile_k / 4; index += threads) {
+            const int row = index / (tile_k / 4);
+            const int col = 4 * (index % (tile_k / 4));
+            const float4 v = *reinterpret_cast<const float4 *>(weights + (first_row + row) * k + offset + col);
+            weight_tile[col + 0][row] = v.x;
+            weight_tile[col + 1][row] = v.y;
+            weight_tile[col + 2][row] = v.z;
+            weight_tile[col + 3][row] = v.w;
+        }
+#pragma unroll
+        for (int index = threadIdx.x; index < tile_tokens * tile_k / 4; index += threads) {
+            const int token = index / (tile_k / 4);
+            const int col = 4 * (index % (tile_k / 4));
+            const float4 v = first_token + token < tokens ?
+                *reinterpret_cast<const float4 *>(x + (first_token + token) * k + offset + col) : make_float4(0, 0, 0, 0);
+            input_tile[col + 0][token] = v.x;
+            input_tile[col + 1][token] = v.y;
+            input_tile[col + 2][token] = v.z;
+            input_tile[col + 3][token] = v.w;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int col = 0; col < tile_k; ++col) {
+            float w[rows_per_thread];
+#pragma unroll
+            for (int i = 0; i < rows_per_thread; ++i) {
+                w[i] = weight_tile[col][row_lane + i * row_lanes];
+            }
+#pragma unroll
+            for (int j = 0; j < tokens_per_thread; ++j) {
+                const float v = input_tile[col][token_lane + j * token_lanes];
+#pragma unroll
+                for (int i = 0; i < rows_per_thread; ++i) {
+                    sum[j][i] = __fmaf_rn(w[i], v, sum[j][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < tokens_per_thread; ++j) {
+        const int token = first_token + token_lane + j * token_lanes;
+        if (token < tokens) {
+#pragma unroll
+            for (int i = 0; i < rows_per_thread; ++i) {
+                dst[token * rows + first_row + row_lane + i * row_lanes] = sum[j][i];
+            }
+        }
+    }
+}
+
 // Reconstruct MMQ's per-32 input quantization before the WMMA product.
 template <bool half_scale, int values_per_lane>
 static __global__ void gfx1151_activation_q8(const float * input, half * output, int n) {
@@ -566,7 +853,8 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
                               const ggml_tensor *         ids,
                               ggml_tensor *               dst,
                               const ggml_tensor *         w2,
-                              ggml_tensor *               dst2) {
+                              ggml_tensor *               dst2,
+                              ggml_tensor *               fused) {
     const int64_t tokens = ids ? x->ne[2] : ggml_nrows(x);
     if (tokens < 256 || tokens > 4096) {
         return false;
@@ -602,6 +890,10 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
     const bool wide_expert = ids && w->type == GGML_TYPE_Q4_K && K == 2048 && M == 512 &&
                              w->ne[2] == 256 && ids->ne[0] == 8 && x->ne[1] == 1 && T <= 1024;
     const int expert_tile = wide_expert ? 64 : 32;
+    if (fused && !(ids ? (wide_expert && w2 && dst2 && fused->op == GGML_OP_GLU) :
+                         (w->type == GGML_TYPE_Q8_0 && K == 256 && M == 8192 && fused->op == GGML_OP_DSV4_HC_PRE))) {
+        return false;
+    }
     // The small row dimension leaves too few workgroups to fill gfx1151 with 128-token tiles.
     const bool narrow_dense = !ids && w->type == GGML_TYPE_Q8_0 &&
                               ((T <= 1024 && ((K == 10240 && M == 320) || (K == 8192 && M == 260))) ||
@@ -622,8 +914,10 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
         tiles.alloc(n_tiles);
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, input_rows.get(), output_rows.get(), tiles.get(),
                                        experts, T, used, channels, expert_tile, ids->nb[1] / sizeof(int32_t), channels,
-                                       false, static_cast<float *>(dst->data), M, dst->nb[1] / sizeof(float),
-                                       dst->nb[2] / sizeof(float), dst->type, stream, dst2 ? static_cast<float *>(dst2->data) : nullptr);
+                                       false, static_cast<float *>(fused ? fused->data : dst->data), M,
+                                       dst->nb[1] / sizeof(float),
+                                       dst->nb[2] / sizeof(float), dst->type, stream,
+                                       dst2 && !fused ? static_cast<float *>(dst2->data) : nullptr);
     } else {
         if (w->ne[2] != 1 || ggml_nrows(dst) != T) {
             return false;
@@ -642,6 +936,16 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
             } else {
                 gfx1151_ssm_f32<<<dim3(3, (T + 15) / 16), 128, 0, stream>>>(weights, input, output, M, K, T);
             }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+        if (w->type == GGML_TYPE_F32 && K == 2048 && M == 256 && T <= 1024 && x->ne[2] == 1 &&
+                ggml_hip_qwen4_enabled() && precision == GGML_PREC_UNDEFINED && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
+                ggml_get_op_params_i32(dst, 1) == GGML_HINT_NONE && !ggml_get_src_scale(dst, 0) &&
+                !ggml_get_src_scale(dst, 1) && !std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) {
+            gfx1151_router_f32<<<dim3(8, (T + 63) / 64), 128, 0, stream>>>(
+                static_cast<const float *>(w->data), static_cast<const float *>(x->data),
+                static_cast<float *>(dst->data), T);
             CUDA_CHECK(cudaGetLastError());
             return true;
         }
@@ -668,10 +972,37 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
         ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data, act.get(), n, stream);
     }
     const dim3 grid((M + 127) / 128, n_tiles);
-    auto       project = [&](const ggml_tensor * weight, ggml_tensor * out) {
+    if (fused) {
+        if (ids) {
+            const auto * gate   = static_cast<const block_q4_K *>(fused->src[0]->src[0]->data);
+            const auto * up     = static_cast<const block_q4_K *>(fused->src[1]->src[0]->data);
+            auto *       output = static_cast<float *>(fused->data);
+            Gfx1151GateUp<16><<<grid, 256, 0, stream>>>(gate, up, act.get(), tiles.get(), input_rows.get(),
+                                                        output_rows.get(), output);
+            Gfx1151GateUp<64><<<grid, 256, 0, stream>>>(gate, up, act.get(), tiles.get(), input_rows.get(),
+                                                        output_rows.get(), output);
+        } else {
+            constexpr int N = 96;
+            RoutedF16GEMMKernel<WeightType::kQ8_0, 128, N, 2, true><<<dim3(M / 128, (T + N - 1) / N), 256, 0, stream>>>(
+                w->data, act.get(), nullptr, T, nullptr, nullptr, static_cast<float *>(fused->data), M, K,
+                static_cast<const float *>(fused->src[0]->data));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    auto project = [&](const ggml_tensor * weight, ggml_tensor * out) {
         if (!ids) {
             if (narrow_dense) {
                 RoutedF16GEMMKernel<WeightType::kQ8_0, 128, 32, 2><<<grid, 256, 0, stream>>>(
+                    weight->data, act.get(), nullptr, T, nullptr, nullptr, (float *) out->data, M, K);
+            } else if (ggml_hip_qwen4_enabled() && T <= 1024 && T >= 512 &&
+                       ((K == 2048 && (M == 12288 || M == 8192 || M == 512)) ||
+                        (K == 4096 && M == 2048) || (K == 256 && M == 8192) || (K == 512 && M == 2048))) {
+                // Process neighboring token tiles before advancing to new weight rows.
+                const unsigned group = K == 4096 ? 2 : (K == 2048 && M >= 8192 ? 16 : grid.x);
+                GGML_ASSERT(grid.x % group == 0);
+                const dim3 grouped(group, grid.y, grid.x / group);
+                RoutedF16GEMMKernel<WeightType::kQ8_0, 128, 128, 2, false, true><<<grouped, 256, 0, stream>>>(
                     weight->data, act.get(), nullptr, T, nullptr, nullptr, (float *) out->data, M, K);
             } else {
                 RoutedF16GEMMKernel<WeightType::kQ8_0, 128, 128, 2><<<grid, 256, 0, stream>>>(
@@ -681,7 +1012,7 @@ bool ggml_hip_gfx1151_prefill(ggml_backend_cuda_context & ctx,
             auto kernel = wide_expert ? RoutedF16GEMMKernel<WeightType::kQ4_K, 128, 64, 2> :
                                         RoutedF16GEMMKernel<WeightType::kQ4_K, 128, 32, 2>;
             kernel<<<grid, 256, 0, stream>>>(weight->data, act.get(), tiles.get(), T, input_rows.get(),
-                                            output_rows.get(), (float *) out->data, M, K);
+                                            output_rows.get(), (float *) out->data, M, K, nullptr);
         } else {
             RoutedF16GEMMKernel<WeightType::kQ5_1, 128, 32, 2>
                 <<<grid, 256, 0, stream>>>(weight->data, act.get(), tiles.get(), T, input_rows.get(), output_rows.get(),

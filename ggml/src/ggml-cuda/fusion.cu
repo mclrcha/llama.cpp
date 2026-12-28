@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #ifdef GGML_USE_HIP
 #include "gfx1151-prefill.cuh"
+#include "gfx1151-qwen4.cuh"
 #endif
 
 #include "fusion.cuh"
@@ -2268,10 +2269,52 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
 #ifdef GGML_USE_HIP
+    // The feature streams stay in their original order. Fuse only the gated
+    // four-stream mean with its Q8 projection and the intervening reshapes.
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[0] == 256 &&
+        node->src[0]->ne[1] == 8192 && node->src[1]->ne[1] >= 256 && node->src[1]->ne[1] <= 1024 &&
+        ggml_is_matrix(node->src[0]) && ggml_is_matrix(node->src[1]) &&
+        ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE && !ggml_get_src_scale(node, 0) &&
+        !ggml_get_src_scale(node, 1) && ggml_prec_get_acc(node) == GGML_PREC_UNDEFINED &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_GFX1151 && ggml_hip_qwen4_enabled() &&
+        cuda_ctx->stream_context().concurrent_events.empty()) {
+        int     j      = i + 1;
+        ggml_op ops[4] = { GGML_OP_MUL_MAT };
+        while (j < cgraph->n_nodes && j < i + 3 && cgraph->nodes[j]->op == GGML_OP_RESHAPE) {
+            ops[j - i] = GGML_OP_RESHAPE;
+            ++j;
+        }
+        if (j > i + 1 && j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_DSV4_HC_PRE) {
+            auto *       mix  = cgraph->nodes[j];
+            const auto * x    = mix->src[0];
+            const auto * gate = mix->src[1];
+            ops[j - i]        = GGML_OP_DSV4_HC_PRE;
+            const int ends[]  = { j };
+            if (gate && gate->op == GGML_OP_RESHAPE && gate->src[0] == node &&
+                (j == i + 2 ? cgraph->nodes[i + 1] == gate :
+                              ((cgraph->nodes[i + 1] == gate && cgraph->nodes[i + 2] == x) ||
+                               (cgraph->nodes[i + 2] == gate && cgraph->nodes[i + 1] == x))) &&
+                ggml_get_op_params_i32(mix, 1) != 0 && ggml_get_op_params_f32(mix, 0) == 0.25f &&
+                x->type == GGML_TYPE_F32 && mix->type == GGML_TYPE_F32 && ggml_are_same_shape(x, gate) &&
+                x->ne[0] == 2048 && x->ne[1] == 4 && x->ne[2] == node->ne[1] && x->ne[3] == 1 &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(mix) && ggml_cuda_is_aligned(x, 16) &&
+                ggml_cuda_is_aligned(mix, 16) && !ggml_cuda_tensors_overlap(x, mix) &&
+                !ggml_cuda_tensors_overlap(node->src[1], mix) && !ggml_cuda_tensors_overlap(node->src[0], mix) &&
+                ggml_can_fuse_subgraph(cgraph, i, j - i + 1, ops, ends, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, ends, 1) &&
+                ggml_hip_gfx1151_prefill(*cuda_ctx, node->src[0], node->src[1], nullptr, node, nullptr, nullptr, mix)) {
+                return j - i;
+            }
+        }
+    }
+
     // Gate and up projections use the same expert order and input quantization.
     if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_Q4_K &&
-            node->src[0]->ne[0] == 2560 && node->src[0]->ne[1] == 640 && node->src[0]->ne[2] == 512 &&
-            node->src[1]->ne[1] == 1 && node->src[2]->ne[0] == 10 && node->src[1]->ne[2] >= 256 &&
+            node->src[1]->ne[1] == 1 && node->src[1]->ne[2] >= 256 &&
+            ((node->src[0]->ne[0] == 2560 && node->src[0]->ne[1] == 640 && node->src[0]->ne[2] == 512 &&
+              node->src[2]->ne[0] == 10) ||
+             (node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 512 && node->src[0]->ne[2] == 256 &&
+              node->src[2]->ne[0] == 8 && ggml_hip_qwen4_enabled())) &&
             i + 1 < cgraph->n_nodes &&
             ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_GFX1151 &&
             cuda_ctx->stream_context().concurrent_events.empty()) {
@@ -2279,14 +2322,35 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const int outputs[] = { i, i + 1 };
         const ggml_op projections[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID };
         if (other->op == GGML_OP_MUL_MAT_ID && other->src[1] == node->src[1] && other->src[2] == node->src[2] &&
-                !ggml_get_src_scale(node, 0) && !ggml_get_src_scale(other, 0) &&
-                !ggml_get_src_scale(node, 1) && !ggml_get_src_scale(other, 1) &&
-                ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE && ggml_get_op_params_i32(other, 1) == GGML_HINT_NONE &&
-                ggml_prec_get_src(node, 1) == ggml_prec_get_src(other, 1) &&
-                ggml_can_fuse_subgraph(cgraph, i, 2, projections, outputs, 2) &&
-                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs, 2) &&
-                ggml_hip_gfx1151_prefill(*cuda_ctx, node->src[0], node->src[1], node->src[2], node, other->src[0], other)) {
-            return 1;
+            !ggml_get_src_scale(node, 0) && !ggml_get_src_scale(other, 0) && !ggml_get_src_scale(node, 1) &&
+            !ggml_get_src_scale(other, 1) && ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE &&
+            ggml_get_op_params_i32(other, 1) == GGML_HINT_NONE &&
+            ggml_prec_get_src(node, 1) == ggml_prec_get_src(other, 1) &&
+            ggml_can_fuse_subgraph(cgraph, i, 2, projections, outputs, 2) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs, 2)) {
+            if (node->src[0]->ne[0] == 2048 && i + 2 < cgraph->n_nodes && node->src[1]->ne[2] <= 1024 &&
+                ggml_prec_get_acc(node) == GGML_PREC_UNDEFINED && ggml_prec_get_acc(other) == GGML_PREC_UNDEFINED) {
+                auto *        glu      = cgraph->nodes[i + 2];
+                const int     result[] = { i + 2 };
+                const ggml_op ops[]    = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+                if (glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) && ggml_cuda_is_aligned(glu, 16) &&
+                    ggml_are_same_shape(node, glu) && !ggml_cuda_tensors_overlap(node->src[0], glu) &&
+                    !ggml_cuda_tensors_overlap(other->src[0], glu) && !ggml_cuda_tensors_overlap(node->src[1], glu) &&
+                    !ggml_cuda_tensors_overlap(node->src[2], glu) &&
+                    (ggml_cuda_should_fuse_mul_mat(node, other, glu) ||
+                     ggml_cuda_should_fuse_mul_mat(other, node, glu)) &&
+                    ggml_can_fuse_subgraph(cgraph, i, 3, ops, result, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, result, 1) &&
+                    ggml_hip_gfx1151_prefill(*cuda_ctx, node->src[0], node->src[1], node->src[2], node, other->src[0],
+                                             other, glu)) {
+                    return 2;
+                }
+            }
+            if (ggml_hip_gfx1151_prefill(*cuda_ctx, node->src[0], node->src[1], node->src[2], node, other->src[0],
+                                         other)) {
+                return 1;
+            }
         }
     }
 #endif

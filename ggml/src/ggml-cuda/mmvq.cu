@@ -2028,30 +2028,9 @@ void ggml_cuda_mul_mat_vec_q(
     const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
 
 #ifdef GGML_USE_HIP
-    if (!ids && !fusion && dst->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_Q8_0 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-            ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ne01 <= 248320 && ne11 >= 1 && ne11 <= 4 &&
-            (ne00 == 2048 || ne00 == 8192 || ne00 == 256 || ne00 == 4096 || ne00 == 512) &&
-            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151 && ggml_hip_qwen4_enabled()) {
-        auto launch = [&](auto tokens) {
-            constexpr int N = decltype(tokens)::value;
-            mul_mat_vec_q8_0_q8_1_strix<N, 1, 4><<<(ne01 + 3) / 4, dim3(32, 4), 0, stream>>>(
-                static_cast<const block_q8_0 *>(src0->data), reinterpret_cast<const block_q8_1 *>(src1_q8_1_d),
-                static_cast<float *>(dst->data), ne00, ne01, ne10_padded / QK8_1);
-        };
-        switch (ne11) {
-            case 1: launch(std::integral_constant<int, 1>{}); break;
-            case 2: launch(std::integral_constant<int, 2>{}); break;
-            case 3: launch(std::integral_constant<int, 3>{}); break;
-            case 4: launch(std::integral_constant<int, 4>{}); break;
-        }
-        return;
-    }
-    // Reuse each Q8 weight block across the tokens verified in an MTP step.
-    if (!ids && !fusion && dst->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_Q8_0 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-            (ne11 == 1 || ne11 == 4) && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
-            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151 &&
-            ((ne00 == 2560 && (ne01 == 248320 || ne01 == 10240)) ||
-             (ne11 == 4 && ne00 == 6144 && ne01 == 2560) || (ne00 == 10240 && ne01 == 320))) {
+    if (!ids && !fusion && dst->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_Q8_0 && ne02 == 1 && ne03 == 1 &&
+            ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151) {
         auto launch = [&](auto tokens, auto rows, auto waves) {
             constexpr int N = decltype(tokens)::value;
             constexpr int R = decltype(rows)::value;
@@ -2064,14 +2043,36 @@ void ggml_cuda_mul_mat_vec_q(
         constexpr std::integral_constant<int, 1> one;
         constexpr std::integral_constant<int, 2> two;
         constexpr std::integral_constant<int, 4> four;
-        if (ne11 == 1) {
-            launch(one, one, four);
-        } else if (ne01 == 10240 || ne01 == 2560) {
-            launch(four, two, one);
-        } else {
-            launch(four, one, four);
+        if (ne01 <= 248320 && ne11 >= 1 && ne11 <= 4 && ggml_hip_qwen4_enabled() &&
+                (ne00 == 2048 || ne00 == 8192 || ne00 == 256 || ne00 == 4096 || ne00 == 512)) {
+            if (ne11 == 4 && ((ne00 == 256 && ne01 == 8192) || (ne00 == 512 && ne01 == 2048))) {
+                // Short rows can share each activation read across two output rows.
+                launch(four, two, one);
+            } else if (ne11 == 4 && ne00 == 8192 && ne01 == 260) {
+                launch(four, one, std::integral_constant<int, 8>{});
+            } else {
+                switch (ne11) {
+                    case 1: launch(one, one, four); break;
+                    case 2: launch(two, one, four); break;
+                    case 3: launch(std::integral_constant<int, 3>{}, one, four); break;
+                    case 4: launch(four, one, four); break;
+                }
+            }
+            return;
         }
-        return;
+        // Reuse each Q8 weight block across the tokens verified in an MTP step.
+        if ((ne11 == 1 || ne11 == 4) &&
+                ((ne00 == 2560 && (ne01 == 248320 || ne01 == 10240)) ||
+                 (ne11 == 4 && ne00 == 6144 && ne01 == 2560) || (ne00 == 10240 && ne01 == 320))) {
+            if (ne11 == 1) {
+                launch(one, one, four);
+            } else if (ne01 == 10240 || ne01 == 2560) {
+                launch(four, two, one);
+            } else {
+                launch(four, one, four);
+            }
+            return;
+        }
     }
 #endif
 

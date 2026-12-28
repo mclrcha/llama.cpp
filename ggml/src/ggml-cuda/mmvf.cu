@@ -7,6 +7,7 @@
 #include "common-math.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
+#include "gfx1151-qwen4.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
@@ -823,6 +824,42 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
+#ifdef GGML_USE_HIP
+// Four tokens share a read of the router weights. Stage all four columns
+// together so the eight waves need just one barrier per row.
+static __global__ void gfx1151_router_verify(const float2 * __restrict__ w, const float2 * __restrict__ x, float * dst) {
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    float sum[4] = {};
+#pragma unroll
+    for (int k = 0; k < 1024; k += 256) {
+        const float2 weight = w[row*1024 + k + tid];
+#pragma unroll
+        for (int token = 0; token < 4; ++token) {
+            ggml_cuda_mad(sum[token], weight, x[token*1024 + k + tid]);
+        }
+    }
+
+    __shared__ float partial[4][8];
+#pragma unroll
+    for (int token = 0; token < 4; ++token) {
+        const float v = warp_reduce_sum<32, true>(sum[token]);
+        if (tid % 32 == 0) {
+            partial[token][tid/32] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int token = tid/8;
+        // Match the two final additions of zero in the padded 32-lane reduction.
+        const float v = (warp_reduce_sum<8>(partial[token][tid % 8]) + 0.0f) + 0.0f;
+        if (tid % 8 == 0) {
+            dst[token*256 + row] = v;
+        }
+    }
+}
+#endif
+
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
     // a BF16 src1 and a BF16 dst only for BF16 and FP8 weights
@@ -854,6 +891,17 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
+
+#ifdef GGML_USE_HIP
+    if (!ids && !fusion && cc == GGML_CUDA_CC_GFX1151 && src0->type == GGML_TYPE_F32 &&
+            ne00 == 2048 && ne01 == 256 && ne02 == 1 && ne03 == 1 && ne11 == 4 && ne12 == 1 && ne13 == 1 &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            ggml_cuda_is_aligned(src0, 8) && ggml_cuda_is_aligned(src1, 8) && ggml_hip_qwen4_enabled()) {
+        gfx1151_router_verify<<<256, 256, 0, ctx.stream()>>>(
+            static_cast<const float2 *>(src0->data), static_cast<const float2 *>(src1->data), dst_d);
+        return;
+    }
+#endif
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 

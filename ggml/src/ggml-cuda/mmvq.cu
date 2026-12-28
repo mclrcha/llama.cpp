@@ -1916,11 +1916,18 @@ static __device__ __forceinline__ void mul_mat_vec_q8_0_q8_1_strix_rows(const bl
     }
 }
 
-template <int n_tokens, int rows_per_wave, int waves>
+template <int K, int M>
+struct strix_q8_shape {
+    static constexpr int cols = K;
+    static constexpr int rows = M;
+};
+
+template <int n_tokens, int rows_per_wave, int waves, typename shape = strix_q8_shape<0, 0>>
 static __global__ void __launch_bounds__(waves * 32)
 mul_mat_vec_q8_0_q8_1_strix(const block_q8_0 * __restrict__ x, const block_q8_1 * __restrict__ y,
                           float * __restrict__ dst, int ncols, int nrows, int stride_y) {
-    mul_mat_vec_q8_0_q8_1_strix_rows<n_tokens, rows_per_wave, waves>(x, y, dst, ncols, nrows, stride_y, blockIdx.x);
+    mul_mat_vec_q8_0_q8_1_strix_rows<n_tokens, rows_per_wave, waves>(x, y, dst,
+        shape::cols ? shape::cols : ncols, shape::rows ? shape::rows : nrows, stride_y, blockIdx.x);
 }
 
 #endif
@@ -2031,32 +2038,39 @@ void ggml_cuda_mul_mat_vec_q(
     if (!ids && !fusion && dst->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_Q8_0 && ne02 == 1 && ne03 == 1 &&
             ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
             ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GFX1151) {
-        auto launch = [&](auto tokens, auto rows, auto waves) {
+        auto launch = [&](auto tokens, auto rows, auto waves, auto shape) {
+            using S = decltype(shape);
+            if (S::cols && (ne00 != S::cols || ne01 != S::rows)) {
+                return false;
+            }
             constexpr int N = decltype(tokens)::value;
             constexpr int R = decltype(rows)::value;
             constexpr int W = decltype(waves)::value;
             const dim3 grid((ne01 + W*R - 1) / (W*R));
-            mul_mat_vec_q8_0_q8_1_strix<N, R, W><<<grid, dim3(32, W), 0, stream>>>(
+            mul_mat_vec_q8_0_q8_1_strix<N, R, W, S><<<grid, dim3(32, W), 0, stream>>>(
                 static_cast<const block_q8_0 *>(src0->data), reinterpret_cast<const block_q8_1 *>(src1_q8_1_d),
                 static_cast<float *>(dst->data), ne00, ne01, ne10_padded / QK8_1);
+            return true;
         };
+        constexpr strix_q8_shape<0, 0> dynamic;
         constexpr std::integral_constant<int, 1> one;
         constexpr std::integral_constant<int, 2> two;
         constexpr std::integral_constant<int, 4> four;
         if (ne01 <= 248320 && ne11 >= 1 && ne11 <= 4 && ggml_hip_qwen4_enabled() &&
                 (ne00 == 2048 || ne00 == 8192 || ne00 == 256 || ne00 == 4096 || ne00 == 512)) {
-            if (ne11 == 4 && ((ne00 == 256 && ne01 == 8192) || (ne00 == 512 && ne01 == 2048))) {
-                // Short rows can share each activation read across two output rows.
-                launch(four, two, one);
-            } else if (ne11 == 4 && ne00 == 8192 && ne01 == 260) {
-                launch(four, one, std::integral_constant<int, 8>{});
-            } else {
-                switch (ne11) {
-                    case 1: launch(one, one, four); break;
-                    case 2: launch(two, one, four); break;
-                    case 3: launch(std::integral_constant<int, 3>{}, one, four); break;
-                    case 4: launch(four, one, four); break;
-                }
+            // Fixed shapes let HIP unroll short rows and remove bounds checks. Preserve
+            // the two rows per wave for the shortest dots and the partial 260-row tile.
+            if (ne11 == 4 && (launch(four, two, one, strix_q8_shape<256, 8192>{}) ||
+                              launch(four, two, one, strix_q8_shape<512, 2048>{}) ||
+                              launch(four, one, std::integral_constant<int, 8>{}, strix_q8_shape<8192, 260>{}) ||
+                              launch(four, one, four, strix_q8_shape<2048, 512>{}))) {
+                return;
+            }
+            switch (ne11) {
+                case 1: launch(one, one, four, dynamic); break;
+                case 2: launch(two, one, four, dynamic); break;
+                case 3: launch(std::integral_constant<int, 3>{}, one, four, dynamic); break;
+                case 4: launch(four, one, four, dynamic); break;
             }
             return;
         }
@@ -2065,11 +2079,11 @@ void ggml_cuda_mul_mat_vec_q(
                 ((ne00 == 2560 && (ne01 == 248320 || ne01 == 10240)) ||
                  (ne11 == 4 && ne00 == 6144 && ne01 == 2560) || (ne00 == 10240 && ne01 == 320))) {
             if (ne11 == 1) {
-                launch(one, one, four);
+                launch(one, one, four, dynamic);
             } else if (ne01 == 10240 || ne01 == 2560) {
-                launch(four, two, one);
+                launch(four, two, one, dynamic);
             } else {
-                launch(four, one, four);
+                launch(four, one, four, dynamic);
             }
             return;
         }
